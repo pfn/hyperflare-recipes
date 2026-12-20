@@ -77,7 +77,7 @@ RECIPE = Recipe(name="muse_glimmer_nvfp4", served_model_name="Muse-Glimmer-1.5-3
         vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
     ),
-    max_images=4, image_bytes=32 << 20,
+    max_images=4, image_bytes=128 << 20,
     verification_rows=0,
     # 39 FP8 sliding rings of 2048 × 2 × 128 per key/value, 13 paged full layers at 128-token pages, and with
     # drafting five FP8 draft rings of 2048 × 8 × 128: `continuation_layout` / `page_bytes` at TP1.
