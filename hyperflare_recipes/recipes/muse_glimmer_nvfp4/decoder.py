@@ -104,7 +104,7 @@ class PreparedFeedForward(torch.nn.Module):
 class PreparedDecoder:
     def __init__(self, weights, scratch, metadata, pool, *, mode, runtime, embedding_runtime,
                  vocabulary_runtime, coordinator, session, name, workspace, examples=None,
-                 scoring=None, vision_state=None, vocabulary_parallel: bool = False):
+                 scoring=None, vision_state=None, vocabulary_parallel: bool = False, steering=None):
         self.weights = weights
         self.vocabulary_parallel = bool(vocabulary_parallel)
         self.scratch = scratch
@@ -125,6 +125,7 @@ class PreparedDecoder:
                 index, w, weights.config, weights.shard, scratch.normalized, scratch.attention,
                 metadata, pool, mode=mode, runtime=runtime, coordinator=coordinator,
                 session=session, name=prefix + ".attention", workspace=workspace,
+                steering=None if steering is None else steering.layers.get(index),
             )
             feedforward = PreparedFeedForward(
                 w, scratch, runtime=runtime, coordinator=coordinator,

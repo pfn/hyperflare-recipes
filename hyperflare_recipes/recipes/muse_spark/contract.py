@@ -8,6 +8,8 @@ import math
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
+from hyperflare_recipes.components.steering import bind_steering_contract
+
 from .frontend import FRONTEND
 from .pool import PAGE_TOKENS
 
@@ -25,8 +27,10 @@ def checkpoint_encoding(name, dtype, shape):
     return c.default_field_encoding(name, dtype, shape)
 
 
-def prepare(signatures, buffers, pool, *, vocabulary, draft_lag=None, vision=None, frontend=FRONTEND):
+def prepare(signatures, buffers, pool, *, vocabulary, draft_lag=None, vision=None, frontend=FRONTEND,
+            steering=False):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()}}
+    core_parameters = bind_steering_contract(inputs, enabled=steering)
     for kind in ("decode", "speculative"):
         if kind in inputs:
             inputs[kind].pop("token_ids", None)
@@ -43,4 +47,4 @@ def prepare(signatures, buffers, pool, *, vocabulary, draft_lag=None, vision=Non
                       tokens_per_record=1, window_tokens=0), *regions],
         graphs=c.graph_contracts(signatures, inputs, continuation=continuation,
                                  pending=c.state_view("request_pending_token", 8), cursor=cursor),
-        vision=vision, frontend=frontend)
+        vision=vision, frontend=frontend, core_parameters=core_parameters)

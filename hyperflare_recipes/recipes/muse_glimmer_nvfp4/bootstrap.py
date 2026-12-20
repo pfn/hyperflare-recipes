@@ -25,6 +25,7 @@ from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, Pre
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.steering import SteeringSidecarV2
 from hyperflare_recipes.components.prompt_logprobs import PreparedScoredPrefill, PromptScoring, prefill_modes
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
@@ -149,6 +150,10 @@ def prepare(snapshot, config, *, progress=None, core_storage):
                                 host_allocator=host_allocate)
     del manifest
     release_unused()
+    steering = None
+    if config.parameters.steering_sidecar is not None:
+        steering = SteeringSidecarV2.load(config.parameters.steering_sidecar, device,
+            hidden_size=weights.config.text["hidden_size"], layer_count=len(weights.layers), label="Muse")
     layout = continuation_layout(weights.config, shard, dflash=config.dflash)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if snapshots < 1:
@@ -165,7 +170,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
             dflash=config.dflash)
         vocabulary = weights.config.vocabulary
         requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
-        inputs = BatchInputs.allocate(tokens, blocks, device, capacity=slots)
+        inputs = BatchInputs.allocate(tokens, blocks, device, capacity=slots, steering=steering is not None)
         admission = AdmissionBuffers.allocate(device, vocab_size=vocabulary, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
         frame = torch.zeros(1, dtype=torch.int32, device=device)
@@ -174,6 +179,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
         identity = hashlib.sha256(json.dumps(dict(config=weights.config.text, headers=headers,
             draft=None if weights.config.draft is None else weights.config.draft.text,
             draft_headers=draft_headers, kv_dtype="float8_e4m3fn",
+            steering=None if steering is None else steering.sha256.hex(),
             contract="muse-glimmer-nvfp4.text.v1"), sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(compile_workers=config.compile_workers,
             autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
@@ -251,13 +257,14 @@ def prepare(snapshot, config, *, progress=None, core_storage):
                 for capacity in sizes:
                     rows = 1 if mode == "prefill" else capacity
                     name = f"{kind}{capacity}" + (suffix if mode == "prefill" else "")
-                    m = Metadata.allocate(capacity, rows, blocks, device)
+                    m = Metadata.allocate(capacity, rows, blocks, device, steering=steering is not None)
                     scratch = (prefill_storage if mode == "prefill" else decode_storage).rows(capacity, rows)
                     decoder = PreparedDecoder(mode_weights, scratch, m, pool, mode=mode, runtime=None,
                         embedding_runtime=None, vocabulary_runtime=None, coordinator=None, session=session,
                         name=name, workspace=arena, examples=examples,
                         scoring=scoring if kind == "scored_prefill" else None,
-                        vision_state=vision_state if vision and mode == "prefill" else None)
+                        vision_state=vision_state if vision and mode == "prefill" else None,
+                        steering=steering)
                     batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool,
                         validate_prefill=vision_state.validate_prefill if vision and mode == "prefill" else None)
                     forward = PreparedGeneration(decoder, batch, completion, frame, sequence,
@@ -328,7 +335,8 @@ def prepare(snapshot, config, *, progress=None, core_storage):
         page_tokens=PAGE_TOKENS, frontend=frontend, sampling_defaults=RECIPE.sampling_defaults.as_dict(), assets=assets,
         model_contract=prepare_contract(signatures, buffers, pool, vocabulary=vocabulary,
                                        draft_lag=0 if config.dflash else None,
-                                       image_slots=config.image_concurrency if vision else None))
+                                       image_slots=config.image_concurrency if vision else None,
+                                       steering=steering is not None))
     free, total = torch.cuda.mem_get_info(device)
     vision_host_bytes = 0 if weights.vision is None else int(getattr(weights.vision, "mapped_host_bytes", 0))
     memory = dict(rank=0, world_size=1, device=config.device, weights_bytes=weights.allocated_bytes,

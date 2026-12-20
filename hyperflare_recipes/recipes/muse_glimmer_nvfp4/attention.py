@@ -13,6 +13,7 @@ import torch
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
+from hyperflare_recipes.components.steering import project_subspace_steering
 from hyperflare_recipes.components.window_attention import commit_window, stage_windows
 from hyperflare_recipes.recipes.muse_spark.pool import KV_DTYPE, PAGE_TOKENS
 from ignition.preparation.examples import declaration_tensor
@@ -83,8 +84,11 @@ def head_norm(values: torch.Tensor, eps: float) -> torch.Tensor:
 
 
 class PreparedAttention(torch.nn.Module):
+    # Class default keeps forward total for constructions that bypass __init__.
+    steering = None
+
     def __init__(self, layer, weights, config, shard, source, scratch, metadata, pool, *, mode,
-                 runtime, coordinator, session, name, workspace):
+                 runtime, coordinator, session, name, workspace, steering=None):
         super().__init__()
         if mode not in ("prefill", "decode", "verify"):
             raise ValueError(f"unsupported Muse Glimmer attention mode: {mode}")
@@ -113,6 +117,9 @@ class PreparedAttention(torch.nn.Module):
         )
         self.eps = config.text["rms_norm_eps"]
         self.query_factor = config.text["qk_scale_factor"]
+        # Post-o_proj subspace steering for this layer; constants are persistent
+        # device tensors shared by every prepared forward.
+        self.steering = steering
         self.projection = prepare_projection(
             source, weights.qkv, scratch.projected,
             session=session, name=name + ".qkv", workspace=workspace,
@@ -279,7 +286,15 @@ class PreparedAttention(torch.nn.Module):
                 commit_window(self.value_cache, v, m.state_rows[0], m.starts[0], m.lengths[0])
 
         gated = attended.flatten(1) * torch.sigmoid(gate)
-        return self.reduction(self.output_projection(gated)).view_as(hidden_states), None
+        output = self.reduction(self.output_projection(gated)).view_as(hidden_states)
+        if self.steering is not None:
+            if m.steering_scale is None:
+                raise ValueError("steered Muse Glimmer attention requires per-token steering scales")
+            output = project_subspace_steering(
+                output, self.steering.basis, self.steering.strength, m.steering_scale,
+                read_input=output, read_basis=self.steering.read_basis, inplace=False,
+            )
+        return output, None
 
     def commit(self, counts: torch.Tensor, record, metadata) -> None:
         if self.commit_writer is not None:

@@ -13,7 +13,7 @@ from .frontend import FRONTEND
 IMAGE_KEYS = ("image_tokens", "image_preparation", "image_layout")
 
 
-def prepare(signatures, buffers, pool, *, vocabulary, draft_lag=None, image_slots=None):
+def prepare(signatures, buffers, pool, *, vocabulary, draft_lag=None, image_slots=None, steering=False):
     """``image_slots`` names the prepared feature slots; ``None`` is the text-only package."""
     text = {name: s for name, s in signatures.items() if s.kind != "vision"}
     vision_graphs = {name: s for name, s in signatures.items() if s.kind == "vision"}
@@ -32,7 +32,7 @@ def prepare(signatures, buffers, pool, *, vocabulary, draft_lag=None, image_slot
         for key in IMAGE_KEYS:
             frontend.pop(key, None)
     contract = _prepare(text, buffers, pool, vocabulary=vocabulary, draft_lag=draft_lag, vision=vision,
-                        frontend=frontend)
+                        frontend=frontend, steering=steering)
     if image_slots is not None:
         # Spark's text inputs name no image tensors; vision graphs bind theirs by field name.
         inputs = c.vision_inputs({field for s in vision_graphs.values() for field in s.inputs})

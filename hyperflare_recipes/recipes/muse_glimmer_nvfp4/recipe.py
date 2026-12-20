@@ -4,11 +4,20 @@
 """Muse Glimmer 30B single-GPU NVFP4 text and vision preparation with the z-lab DFlash2 drafter."""
 
 from dataclasses import dataclass
+from hashlib import file_digest
 from pathlib import Path
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
-from ignition.parameters import PromptLogprobsParameters, RecipeParameters, SpeculationParameters, VisionParameters
+from ignition.errors import UsageError
+from ignition.parameters import (
+    PromptLogprobsParameters,
+    RecipeParameters,
+    SpeculationParameters,
+    VisionParameters,
+    ParameterScope,
+    param,
+)
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import NativeDenseActivationsParameters
@@ -19,6 +28,38 @@ class MuseGlimmerParameters(RecipeParameters):
     """Preparation parameters for Muse Glimmer 30B NVFP4."""
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
+    steering_sidecar: str | None = param(
+        None,
+        flag="--steering-sidecar",
+        metavar="PATH",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help="path to a safetensors steering sidecar (v1 rank 2 or v2 rank 1..3); v2 accepts scalar or vector"
+             " strength in [0, 2] and optional post_o_proj read_basis, not pre_o_proj; scaled per request by"
+             " core_parameters.steering_scale in [0, 1]",
+        status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
+    )
+
+    def validate(self, context):
+        super().validate(context)
+        if self.steering_sidecar is not None:
+            sidecar_path = Path(self.steering_sidecar).expanduser()
+            if not sidecar_path.is_file():
+                raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
+
+    def manifest_parameters(self, context):
+        entries = super().manifest_parameters(context)
+        if self.steering_sidecar is not None:
+            # Weight reuse compares target parameters independently of the forward cache.
+            path = Path(self.steering_sidecar).expanduser()
+            try:
+                with path.open("rb") as sidecar:
+                    digest = file_digest(sidecar, "sha256").hexdigest()
+            except OSError as exc:
+                raise UsageError(f"failed to read --steering-sidecar file {path}: {exc}") from exc
+            entries.append(("muse_glimmer_nvfp4.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
+        return entries
 
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
