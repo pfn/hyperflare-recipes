@@ -238,10 +238,13 @@ MIMO_V2_IMAGE_SPEC = ImageProcessorSpec(
 )
 
 
-def _extract_muse_glimmer(image, _model):
+def _extract_muse_glimmer(image, model):
     max_image_tokens = image.get("max_image_tokens")
     if type(max_image_tokens) is not int or not 0 < max_image_tokens <= 4096:
         raise ValueError("Muse Glimmer max_image_tokens must be in 1..=4096")
+    video_token_id = model.get("video_token_id")
+    if type(video_token_id) is not int:
+        raise ValueError("Muse Glimmer model config must declare an integer video_token_id")
     return {
         "max_image_tokens": max_image_tokens,
         "image_mean": image.get("image_mean"),
@@ -250,6 +253,7 @@ def _extract_muse_glimmer(image, _model):
             "start_token": "<|image_start|>",
             "end_token": "<|image_end|>",
         },
+        "video_token_id": video_token_id,
     }
 
 

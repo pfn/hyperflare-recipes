@@ -18,10 +18,13 @@ IMAGE_TOKEN = "<|patch|>"
 IMAGE_START_TOKEN = "<|image_start|>"
 IMAGE_END_TOKEN = "<|image_end|>"
 VIDEO_TOKEN = "<|video|>"
+VID_START_TOKEN = "<|vid_start|>"
+VID_FRAME_SEPARATOR_TOKEN = "<|vid_frame_separator|>"
+VID_END_TOKEN = "<|vid_end|>"
 IMAGE_TOKEN_ID = 200092
 VIDEO_TOKEN_ID = 200091
 
-FRONTEND = dict(_SPARK_FRONTEND, rejected_tokens=[VIDEO_TOKEN_ID])
+FRONTEND = dict(_SPARK_FRONTEND)
 _IMAGE_PREPARATION = getattr(
     p,
     "MUSE_GLIMMER_IMAGE_PREPARATION",
@@ -62,6 +65,20 @@ def prepare_frontend(snapshot, *, eos_token_ids, vision: bool = True):
         end_id = _require_atomic_token(tokenizer, IMAGE_END_TOKEN)
         if len({image_token_id, start_id, end_id}) != 3:
             raise ValueError("Muse Glimmer image envelope tokens must map to distinct token IDs")
+        # The layout expands <|video|> into this form; the tokenizer must
+        # carry each marker atomically for the expansion to re-encode it.
+        for marker in (VID_START_TOKEN, VID_FRAME_SEPARATOR_TOKEN, VID_END_TOKEN):
+            _require_atomic_token(tokenizer, marker)
+        # The native path samples at a fixed rate and pairs frames; a
+        # checkpoint whose video preprocessor disagrees would decode
+        # differently than the reference sampler.
+        video = json.loads((snapshot / "processor_config.json").read_text()).get("video_processor")
+        expected = {"fps": 2.0, "temporal_patch_size": 2, "max_video_frame_tokens": 256}
+        if not isinstance(video, dict) or any(video.get(key) != value for key, value in expected.items()):
+            raise ValueError(
+                "Muse Glimmer video processor must sample at fps 2.0 with "
+                "temporal_patch_size 2 and 256 max frame tokens"
+            )
         image_spec = muse_glimmer_image_spec()
     return _prepare_frontend(snapshot, eos_token_ids=settings["eos_token_ids"], image_spec=image_spec)
 
