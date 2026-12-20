@@ -5,16 +5,19 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, Recipe, SamplingDefaults, SpeculativeMethod
 from ignition.errors import UsageError
 from ignition.parameters import (
     ParameterContext,
+    ParameterScope,
     PromptLogprobsParameters,
     SpeculationParameters,
     VisionParameters,
+    param,
 )
 
 from hyperflare_recipes.parameters import (
@@ -25,11 +28,16 @@ from hyperflare_recipes.parameters import (
 from hyperflare_recipes.recipes.kimi3.recipe import (
     Kimi3Parameters,
     RECIPE as KIMI3,
-    _inspect_exl3_replacement,
+    _inspect_replacement,
     prepare as prepare_kimi,
     usage,
 )
 from .dspark_config import DSPARK_REPOSITORY, DSPARK_REVISION, WINDOW_REPOSITORY, WINDOW_REVISION
+
+# Three replicated BF16 projection matrices and two LayerNorm vectors per DSA layer.
+_REPLICATED_INDEXER_BYTES = 24 * 2 * (4096 * 1536 + 128 * 7168 + 32 * 7168 + 2 * 128)
+# Each full-context draft page has five layers of 128 unit-scale E4M3 latent records.
+_DRAFT_PAGE_BYTES = 5 * 128 * 576
 
 
 @dataclass(frozen=True)
@@ -54,8 +62,30 @@ class Kimi31Parameters(Kimi3Parameters):
         markov_head_choices=("fp8",),
     )
 
+    draft_kv_dtype: str | None = param(
+        None, flag="--draft-kv-dtype", choices=("fp8", "bf16"), default_label="bf16",
+        group="advanced options", scope=ParameterScope.DEPLOYMENT, requires_speculation=True,
+        help="store accepted full-context MLA draft records in unit-scale E4M3 or BF16",
+    )
+
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        if self.speculation is not None and self.speculation.method is None and self.draft_kv_dtype == "fp8":
+            # Unit-scale E4M3 halves each full-context draft page and its continuation partial-page copy.
+            costs = replace(costs, page_bytes=costs.page_bytes - _DRAFT_PAGE_BYTES,
+                            state_row_bytes=costs.state_row_bytes - _DRAFT_PAGE_BYTES)
+        return super().adjust_rank_costs(costs, context)
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if context.world_size is not None and context.world_size > 1:
+            # Every K3.1 checkpoint stores one BF16 indexer, but each rank loads a full copy.
+            weights_bytes += ((context.world_size - 1) * _REPLICATED_INDEXER_BYTES) // context.world_size
+        return weights_bytes
+
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.draft_kv_dtype is not None and (self.speculation is None or self.speculation.method is not None):
+            raise UsageError("--draft-kv-dtype requires the full-context MLA draft")
         if self.speculation is not None:
             method = self.speculation.method
             dq = self.draft_quantization
@@ -78,12 +108,12 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     if eff_cp not in (4, 8, 16) or eff_cp > plan.world_size:
         raise ValueError("Kimi K3.1 supports DCP4, DCP8 or DCP16 within its tensor-parallel size")
     if plan.speculation is not None and plan.speculation.method == "dflash2":
-        from .dflash_config import REPOSITORY, REVISION
+        from .dflash_config import DRAFT_DIRECTORY as DFLASH_DRAFT_DIRECTORY, REPOSITORY, REVISION
 
         return prepare_kimi(
             snapshot, plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache,
             progress=progress, retain_graphs=retain_graphs, core_storage=core_storage, ranks=ranks,
-            recipe=RECIPE, draft_source=(REPOSITORY, REVISION), draft_directory="dflash2",
+            recipe=RECIPE, draft_source=(REPOSITORY, REVISION), draft_directory=DFLASH_DRAFT_DIRECTORY,
         )
     if plan.speculation is not None and plan.speculation.method == "dspark":
         return prepare_kimi(
@@ -98,6 +128,15 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     )
 
 
+_NATIVE_CHECKPOINT = Checkpoint(
+    alias="kimi-k3.1-pro", repository="moonshotai/Kimi-K3.1-Pro",
+    revision="d9e99b0792a5e93b78ea9bea62a68167e36ddd9e", architecture="KimiK31ForConditionalGeneration",
+    stored_bytes=1_561_217_377_280, device_bytes=1_561_217_377_280 + 8_558_149_632,
+    draft_bytes=8_558_149_632,
+    scale_compressed_device_bytes={"csf": 1_491_026_420_236 + _REPLICATED_INDEXER_BYTES + 8_558_149_632},
+)
+
+
 RECIPE = Recipe(
     name="kimi31",
     served_model_name="Kimi-K3.1-Pro",
@@ -105,19 +144,7 @@ RECIPE = Recipe(
     usage=usage,
     # https://huggingface.co/moonshotai/Kimi-K3.1-Pro#3-evaluation-results
     sampling_defaults=SamplingDefaults(temperature=1., top_p=.95, top_k=-1),
-    checkpoints=(
-        Checkpoint(
-            alias="kimi-k3.1-pro",
-            repository="moonshotai/Kimi-K3.1-Pro",
-            revision="d9e99b0792a5e93b78ea9bea62a68167e36ddd9e",
-            architecture="KimiK31ForConditionalGeneration",
-            stored_bytes=1_561_217_377_280,
-            # K3's matching target layout plus 357,052,416 BF16 indexer bytes replicated on sixteen ranks.
-            device_bytes=1_491_026_420_236 + 16 * 357_052_416 + 8_558_149_632,
-            draft_bytes=8_558_149_632,
-            scale_compressed_device_bytes={"csf": 1_491_026_420_236 + 16 * 357_052_416 + 8_558_149_632},
-        ),
-    ),
+    checkpoints=(_NATIVE_CHECKPOINT,),
     context=1048576,
     page_tokens=128,
     parameters=Kimi31Parameters(
@@ -138,7 +165,7 @@ RECIPE = Recipe(
     verification_rows=0,
     max_images=4,
     image_bytes=32 << 20,
-    inspect_replacement=_inspect_exl3_replacement,
+    inspect_replacement=partial(_inspect_replacement, native=_NATIVE_CHECKPOINT),
     speculative_methods=MappingProxyType({
         "dflash2": SpeculativeMethod(MappingProxyType({
             8: RankCosts(state_row_bytes=68_710_400, page_bytes=2_174_976, graph_bytes=3 << 29, page_tokens=128 * 8),
@@ -153,8 +180,8 @@ RECIPE = Recipe(
     b12x_environment=KIMI3.b12x_environment,
     # Graph storage is a planning allowance; actual graph memory is reported after preparation.
     ranks=MappingProxyType({
-        8: RankCosts(state_row_bytes=63_181_056, page_bytes=2_912_256, graph_bytes=3 << 29, page_tokens=128 * 8),
-        16: RankCosts(state_row_bytes=33_238_272, page_bytes=2_912_256, graph_bytes=9 << 29, page_tokens=128 * 16),
+        8: RankCosts(state_row_bytes=63_549_696, page_bytes=2_174_976 + 2 * _DRAFT_PAGE_BYTES, graph_bytes=3 << 29, page_tokens=128 * 8),
+        16: RankCosts(state_row_bytes=33_238_272, page_bytes=2_174_976 + 2 * _DRAFT_PAGE_BYTES, graph_bytes=9 << 29, page_tokens=128 * 16),
     }),
     plain_ranks=MappingProxyType({
         8: RankCosts(state_row_bytes=58_361_088, page_bytes=2_174_976, graph_bytes=3 << 29, page_tokens=128 * 8),

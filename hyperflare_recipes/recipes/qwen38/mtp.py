@@ -216,9 +216,13 @@ class PreparedMTP:
             replace(scratch.hyperconnection, block_input=scratch.hidden),
             priming_state=scratch.residual, session=session, name=f"{name}.final_mixer",
             runtime=runtime, coordinator=coordinator)
+        from hyperflare_recipes.components.hyperconnection_decode_pdl import (
+            decode_combine_mix_pdl_max_tokens,
+        )
+
         self.attn_hc.prepare_combine_norm(self.mlp_hc, priming_state=scratch.residual,
             session=session, name=f"{name}.attn_combine_norm",
-            allow_combine_mix=scratch.residual.shape[0] <= 32)
+            allow_combine_mix=scratch.residual.shape[0] <= decode_combine_mix_pdl_max_tokens(scratch.residual.device))
         self.reductions = ()
         if runtime is not None:
             from hyperflare_recipes.components.collectives import PreparedAllReduce
@@ -230,19 +234,25 @@ class PreparedMTP:
                     session=session, coordinator=coordinator, name=f"{name}.moe_reduce",
                     has_addend=not getattr(self.moe.experts, "reduces_into_shared", False)),
             )
-        if vocabulary_runtime is None and weights.draft_head is not None:
-            self.lm_head = QuantizedProjection(scratch.selected_hidden, weights.draft_head, scratch.logits,
-                                               session=session, name=f"{name}.lm_head", activation_mode="a16", workspace=workspace)
-        elif vocabulary_runtime is None:
-            self.lm_head = UnquantizedProjection(scratch.selected_hidden, weights.lm_head, scratch.logits,
-                                         session=session, name=f"{name}.lm_head")
+        head = weights.draft_head if weights.draft_head is not None else weights.lm_head
+        head_activation_mode = "a16" if weights.draft_head is not None else "auto"
+        if vocabulary_runtime is None:
+            if weights.draft_head is not None or (
+                not isinstance(head, torch.Tensor) and hasattr(head, "out_features")
+            ):
+                self.lm_head = QuantizedProjection(scratch.selected_hidden, head, scratch.logits,
+                    session=session, name=f"{name}.lm_head",
+                    activation_mode=head_activation_mode, workspace=workspace)
+            else:
+                self.lm_head = UnquantizedProjection(scratch.selected_hidden, head, scratch.logits,
+                    session=session, name=f"{name}.lm_head")
         else:
             from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 
-            head = weights.draft_head if weights.draft_head is not None else weights.lm_head
             self.lm_head = PreparedVocabularyProjection(scratch.selected_hidden, head,
                 scratch.local_logits, scratch.logits, runtime=vocabulary_runtime, session=session,
-                coordinator=coordinator, name=f"{name}.lm_head", workspace=workspace)
+                coordinator=coordinator, name=f"{name}.lm_head",
+                activation_mode=head_activation_mode, workspace=workspace)
 
     def rebind_pages_for_preparation(self, state):
         self.attention.rebind_pages_for_preparation(state)

@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -15,17 +16,16 @@ from safetensors.torch import load_file
 import torch
 
 from b12x.moe import fused_moe
-from b12x.moe._shared.kernels.nvfp4_prefill_direct_pool import (
-    nvfp4_prefill_direct_pool_supported,
-)
 from hyperflare_recipes.components.tiered_moe.ops import (
     _op_embed_prefetch,
     _op_join_predict,
     _op_set_tok_surv,
     _op_shadow_init_ctx,
+    nvfp4_w1_rows,
 )
 from hyperflare_recipes.components.tiered_moe.packer import (
     ALIGN_4K,
+    DEFAULT_PREDICTOR_MODELS,
     DEFAULT_PREDICTOR_REPOSITORY,
     EMBED_RESHAPER_KEYS,
     ExpertSlabLayout,
@@ -46,10 +46,101 @@ from hyperflare_recipes.components.tiered_moe.packer import (
     validate_offload_checkpoint,
 )
 from hyperflare_recipes.components.tiered_moe_kernel import initialize as init_tiered_kernel
+from ignition.components import async_transfer
 from ignition.preparation.execution import AsyncTransferChannel, TunedBinding, TuningGraph
 from ignition.preparation.persistent import persistent_copy, persistent_empty, persistent_zeros
 from ignition.preparation.runtime_core import record_export_graph
 from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+
+# Cap persistent multi-atom TrellisMX unpack scratch to 16 concurrent slots (~141 MiB/GPU
+# at 8.85 MiB/slab vs ~1.13 GiB at s_active_max=128); 192-CTA phase1+phase2 unpack the first
+# min(K, 16) slabs at full GDDR7 bandwidth, and overflow handles any K > 16 tail.
+TRELLIS_UNPACK_SCRATCH_SLOTS = 16
+
+
+def direct_pool_nvfp4_w13_layout(layout: ExpertSlabLayout) -> str:
+    """Return effective FC1 gate/up layout for direct-pool kernels ('w13' when slabs were normalized in place)."""
+    impl_plan = getattr(layout, "template_impl_plan", None)
+    w13_layout = str(getattr(impl_plan, "w13_layout", "w13"))
+    if getattr(layout, "template_w13_normalized", False) and w13_layout == "w31":
+        return "w13"
+    return w13_layout
+
+
+def direct_pool_nvfp4_probe_kwargs(
+    impl_plan: Any,
+    *,
+    csf_resident: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build ``(prefill_kwargs, decode_kwargs)`` for b12x direct-pool NVFP4 support probes."""
+    swiglu_limit = getattr(impl_plan, "swiglu_limit", None)
+    swiglu_clamp_after_silu = bool(getattr(impl_plan, "swiglu_clamp_after_silu", False))
+    swiglu_alpha = getattr(impl_plan, "swiglu_alpha", None)
+    swiglu_beta = getattr(impl_plan, "swiglu_beta", None)
+    base_kwargs: dict[str, Any] = {"csf_inline_scales": True} if csf_resident else {}
+    if swiglu_alpha is not None:
+        base_kwargs["swiglu_alpha"] = swiglu_alpha
+    if swiglu_beta is not None:
+        base_kwargs["swiglu_beta"] = swiglu_beta
+    prefill_kwargs = dict(base_kwargs)
+    decode_kwargs = dict(base_kwargs)
+    if swiglu_limit is not None:
+        decode_kwargs["swiglu_limit"] = swiglu_limit
+    if swiglu_clamp_after_silu:
+        decode_kwargs["swiglu_clamp_after_silu"] = swiglu_clamp_after_silu
+    return prefill_kwargs, decode_kwargs
+
+
+def direct_pool_nvfp4_slab_compatible(
+    layout: ExpertSlabLayout,
+    *,
+    hidden: int,
+    inter: int,
+    device: torch.device,
+    csf_resident: bool,
+) -> bool:
+    """Return True when ``layout`` satisfies the SM120+ direct-pool NVFP4 slab contract."""
+    if device.type != "cuda" or torch.cuda.get_device_capability(device)[0] < 12:
+        return False
+    if getattr(layout, "atoms_per_expert", 0) > 0:
+        return False
+    if getattr(layout, "template_rep_spec", None) is not None:
+        return False
+    if csf_resident and int(getattr(layout, "csf_destination", 0)) != 0:
+        return False
+    impl_plan = getattr(layout, "template_impl_plan", None)
+    quant_modes = getattr(impl_plan, "quant_modes", ())
+    activation = str(getattr(impl_plan, "activation", "silu"))
+    w1_rows = nvfp4_w1_rows(activation, inter)
+    if w1_rows is None:
+        return False
+    b_w1 = int(layout.b_w1)
+    b_w2 = int(layout.b_w2)
+    b_w1s = int(layout.b_w1s)
+    b_w2s = int(layout.b_w2s)
+    off_w1 = 0
+    off_w2 = b_w1
+    off_w1s = 0 if csf_resident else b_w1 + b_w2
+    off_w2s = 0 if csf_resident else b_w1 + b_w2 + b_w1s
+    scales_ok = (
+        (b_w1s == 0 and b_w2s == 0)
+        if csf_resident
+        else (
+            b_w1s == w1_rows * (hidden // 16)
+            and b_w2s == hidden * (inter // 16)
+        )
+    )
+    return bool(
+        "nvfp4" in quant_modes
+        and getattr(layout, "w1_dtype", None) == torch.uint8
+        and getattr(layout, "w2_dtype", None) == torch.uint8
+        and b_w1 == w1_rows * (hidden // 2)
+        and b_w2 == hidden * (inter // 2)
+        and scales_ok
+        and int(layout.slab_bytes) % 256 == 0
+        and all(off % 16 == 0 for off in (off_w1, off_w2, off_w1s, off_w2s))
+    )
 
 
 def supports_direct_pool_nvfp4(
@@ -57,41 +148,40 @@ def supports_direct_pool_nvfp4(
     layout: ExpertSlabLayout,
     device: torch.device,
 ) -> bool:
-    """Return True when SM120+ direct-pool NVFP4 kernels cover both decode and prefill."""
-    if device.type != "cuda" or torch.cuda.get_device_capability(device)[0] < 12:
-        return False
-    if getattr(layout, "atoms_per_expert", 0) > 0:
-        return False
-    if layout.template_rep_spec is not None:
-        return False
-    impl_plan = getattr(layout, "template_impl_plan", None)
-    quant_modes = getattr(impl_plan, "quant_modes", ())
-    activation = str(getattr(impl_plan, "activation", "silu"))
-    w13_layout = str(getattr(impl_plan, "w13_layout", "w13"))
+    """Return True when layout and b12x support SM120+ direct-pool NVFP4 (gates both prefill and decode; each layer also probes its own geometry)."""
     hidden = int(config.hidden_size)
     inter = int(config.intermediate_size)
-    off_w1 = 0
-    off_w2 = layout.b_w1
-    off_w1s = layout.b_w1 + layout.b_w2
-    off_w2s = layout.b_w1 + layout.b_w2 + layout.b_w1s
+    csf_resident = bool(getattr(layout, "csf_resident_scales", False))
+    if not direct_pool_nvfp4_slab_compatible(
+        layout, hidden=hidden, inter=inter, device=device, csf_resident=csf_resident
+    ):
+        return False
+    impl_plan = getattr(layout, "template_impl_plan", None)
+    activation = str(getattr(impl_plan, "activation", "silu"))
+    w13_layout = direct_pool_nvfp4_w13_layout(layout)
+    prefill_kwargs, decode_kwargs = direct_pool_nvfp4_probe_kwargs(
+        impl_plan, csf_resident=csf_resident
+    )
+    if fused_moe.nvfp4_prefill_direct_pool_supported(
+        k=hidden,
+        inter=inter,
+        m=16,
+        top_k=config.top_k,
+        activation=activation,
+        w13_layout=w13_layout,
+        source_tile_m=64,
+        **prefill_kwargs,
+    ):
+        return True
     return bool(
-        "nvfp4" in quant_modes
-        and layout.w1_dtype == torch.uint8
-        and layout.w2_dtype == torch.uint8
-        and layout.b_w1 == 2 * inter * (hidden // 2)
-        and layout.b_w2 == hidden * (inter // 2)
-        and layout.b_w1s == 2 * inter * (hidden // 16)
-        and layout.b_w2s == hidden * (inter // 16)
-        and layout.slab_bytes % 256 == 0
-        and all(off % 16 == 0 for off in (off_w1, off_w2, off_w1s, off_w2s))
-        and nvfp4_prefill_direct_pool_supported(
+        fused_moe.nvfp4_decode_tc_direct_pool_supported(
             k=hidden,
             inter=inter,
-            m=16,
+            m=1,
             top_k=config.top_k,
             activation=activation,
             w13_layout=w13_layout,
-            source_tile_m=64,
+            **decode_kwargs,
         )
     )
 
@@ -130,7 +220,10 @@ class TieredMoeRuntime:
         self.config = config
         self.device = torch.device(device)
         self.cache_dir = str(Path(kernel_cache).resolve())
-        self.dir_path, self.seg_paths, self.layout = packer.finalize()
+        dir_path, self.seg_paths, self.layout = packer.finalize()
+        if dir_path is None:
+            raise RuntimeError("TieredMoeRuntime requires a finalized directory.bin artifact")
+        self.dir_path = dir_path
         self.seg_names: tuple[str, ...] = packer.segment_names
         self.is_trellis_p8 = isinstance(self.layout, TrellisSlabLayout)
         self.layer_scales: tuple[OffloadedLayerScales | OffloadedTrellisLayer, ...] = (
@@ -167,7 +260,12 @@ class TieredMoeRuntime:
         self.sfb_bytes = int(getattr(self.layout, "sfb_aligned_bytes", 0))
         self.i_atom = int(getattr(self.layout, "i_atom", 0))
         self.n64_repack = int(bool(getattr(self.layout, "n64_repack", False)))
-        self.control_bytes = 256 + config.ring_capacity * 64 + config.completion_slots * 8
+        self.canonical_presplit = int(getattr(self.layout, "weight_pack", "standard") == "canonical_presplit")
+        self.control_bytes = (
+            async_transfer.HEADER_BYTES
+            + config.ring_capacity * async_transfer.COMMAND_BYTES
+            + config.completion_slots * 8
+        )
         self.prefill_wave_cap = max(1, min(E, config.s_active_max) // 2)
 
         # 1. Runtime-sized DEVICE_POOL (back only prep capacity during capture so oversized models export on 1 GPU).
@@ -223,7 +321,7 @@ class TieredMoeRuntime:
             self.control_tensor = self.control_region.device_view
             self._owns_control_region = False  # Owned by core_storage.host_regions.
         else:
-            from b12x.sequence import MappedHostAllocation
+            from ignition.preparation.storage_views import MappedHostAllocation
 
             self.device_pool = persistent_zeros(pool_shape, dtype=torch.uint8, device=self.device)
             self.control_region = MappedHostAllocation((self.control_bytes,), torch.uint8, self.device)
@@ -288,8 +386,9 @@ class TieredMoeRuntime:
             for t in (self.expert_rate_all, self.rate_bytes, self.vram_slot_byte_off, self.ram_slot_byte_off):
                 record_numeric_tensor(t)
             if self.atoms_per_expert > 1:
+                unpack_slots = min(config.s_active_max, TRELLIS_UNPACK_SCRATCH_SLOTS)
                 self.trellis_unpack_scratch: torch.Tensor | None = persistent_empty(
-                    (config.s_active_max, self.layout.max_slab_bytes),
+                    (unpack_slots, self.layout.max_slab_bytes),
                     dtype=torch.uint8,
                     device=self.device,
                 )
@@ -343,7 +442,7 @@ class TieredMoeRuntime:
         # 4. Small per-step scratch buffers for active list, wait cookies, prefill waves, and predictors.
         S_max = config.s_active_max
         self.active_count = persistent_zeros((1,), dtype=torch.int32, device=self.device)
-        self.active_expert_ids = persistent_zeros((S_max,), dtype=torch.int32, device=self.device)
+        self.active_expert_ids = persistent_copy(torch.full((S_max,), -1, dtype=torch.int32, device=self.device))
         self.gather_src_slots = persistent_zeros((S_max,), dtype=torch.int32, device=self.device)
         self.wait_comp_slots = persistent_copy(torch.full((S_max,), -1, dtype=torch.int32, device=self.device))
         self.wait_cookies = persistent_zeros((S_max,), dtype=torch.int64, device=self.device)
@@ -418,6 +517,9 @@ class TieredMoeRuntime:
         self.stg_a2g: torch.Tensor | None = None
         self.stg_w2a: torch.Tensor | None = None
         self.stg_rep_workspace: torch.Tensor | None = None
+        self.stg_csf_exp_w1s: torch.Tensor | None = None
+        self.stg_csf_exp_w2s: torch.Tensor | None = None
+        self.stg_csf_active_ids: torch.Tensor | None = None
         self.staging_tensors: list[torch.Tensor] = []
         self.staged_experts_weights: fused_moe.PreparedExperts | None = None
         if self.is_trellis_p8:
@@ -445,6 +547,10 @@ class TieredMoeRuntime:
                 )
                 attached_layers.append(attached)
             self.trellis_layer_experts = tuple(attached_layers)
+            # Release the packer's temporary placeholder pool now that every layer references device_pool.
+            if torch.cuda.is_available():
+                with torch.cuda.device(self.device):
+                    torch.cuda.empty_cache()
         elif not self.direct_pool_nvfp4:
             self.ensure_staging()
 
@@ -595,10 +701,10 @@ class TieredMoeRuntime:
         e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
 
         def _alloc_staging(shape: tuple[int, ...], dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
-            # Inductor's pattern matcher skips auto_functionalized_v2 nodes whose mutated base
-            # tensor uses float8_e8m0fnu. Back those buffers with uint8 for wait_and_gather while
-            # exposing the typed view to b12x.
-            if e8m0_dtype is not None and dtype == e8m0_dtype:
+            # Back float8_e8m0fnu and float8_e4m3fn staging scale buffers with uint8 storage for
+            # Inductor custom-op mutation compatibility (wait_and_gather and _op_expand_csf_scales)
+            # while exposing the typed view to b12x.
+            if dtype == torch.float8_e4m3fn or (e8m0_dtype is not None and dtype == e8m0_dtype):
                 raw = persistent_empty(shape, dtype=torch.uint8, device=self.device)
                 return raw.view(dtype), raw
             tensor = persistent_empty(shape, dtype=dtype, device=self.device)
@@ -618,13 +724,39 @@ class TieredMoeRuntime:
         ]
         for t in self.staging_tensors:
             record_numeric_tensor(t)
+        if getattr(self.layout, "csf_resident_scales", False):
+            self.stg_csf_exp_w1s = persistent_empty(
+                (self.config.num_experts, *self.layout.w1s_shape),
+                dtype=torch.uint8,
+                device=self.device,
+            )
+            self.stg_csf_exp_w2s = persistent_empty(
+                (self.config.num_experts, *self.layout.w2s_shape),
+                dtype=torch.uint8,
+                device=self.device,
+            )
+            self.stg_csf_active_ids = persistent_copy(
+                torch.full((S_max,), -1, dtype=torch.int32, device=self.device)
+            )
+            record_numeric_tensor(self.stg_csf_exp_w1s)
+            record_numeric_tensor(self.stg_csf_exp_w2s)
+            record_numeric_tensor(self.stg_csf_active_ids)
 
-        stg_impl_plan = replace(self.layout.template_impl_plan, num_experts=S_max)
-        stg_outer_plan = replace(
-            self.layout.template_outer_plan,
-            geometry=replace(self.layout.template_outer_plan.geometry, num_experts=S_max),
-            _impl=stg_impl_plan,
-        )
+        impl_updates: dict[str, Any] = {"num_experts": S_max}
+        if getattr(self.layout, "csf_resident_scales", False) and hasattr(
+            self.layout.template_impl_plan, "csf_inline_scales"
+        ):
+            impl_updates["csf_inline_scales"] = False
+        stg_impl_plan = replace(self.layout.template_impl_plan, **impl_updates)
+        outer_updates: dict[str, Any] = {
+            "geometry": replace(self.layout.template_outer_plan.geometry, num_experts=S_max),
+            "_impl": stg_impl_plan,
+        }
+        if getattr(self.layout, "csf_resident_scales", False) and hasattr(
+            self.layout.template_outer_plan, "scale_compression"
+        ):
+            outer_updates["scale_compression"] = None
+        stg_outer_plan = replace(self.layout.template_outer_plan, **outer_updates)
         stg_rep = None
         self.stg_rep_workspace = None
         if self.layout.template_rep_spec is not None:
@@ -656,6 +788,7 @@ class TieredMoeRuntime:
             a2_gscale=self.stg_a2g, w2_fp4=self.stg_w2, w2_blockscale=self.stg_w2s, w2_alphas=self.stg_w2a,
             representation=stg_rep,
             **({"a4_prefill_scales": True} if getattr(self.layout, "template_a4_prefill_scales", False) else {}),
+            **({"w13_normalized": True} if getattr(self.layout, "template_w13_normalized", False) else {}),
         )
         self.staged_experts_weights = fused_moe.PreparedExperts(plan=stg_outer_plan, _impl=stg_impl)
         return self.staged_experts_weights
@@ -685,6 +818,12 @@ class TieredMoeRuntime:
             tensors.extend((self.stg_w1, self.stg_w2, self.stg_w1s, self.stg_w2s))
             if self.stg_rep_workspace is not None:
                 tensors.append(self.stg_rep_workspace)
+            if self.stg_csf_exp_w1s is not None:
+                tensors.append(self.stg_csf_exp_w1s)
+            if self.stg_csf_exp_w2s is not None:
+                tensors.append(self.stg_csf_exp_w2s)
+            if self.stg_csf_active_ids is not None:
+                tensors.append(self.stg_csf_active_ids)
         tensors.extend((
             *self.prefill_wave_tensors,
             self.wait_n_cmds,
@@ -743,6 +882,7 @@ class TieredMoeRuntime:
         sfb_bytes = self.sfb_bytes
         i_atom = self.i_atom
         n64_repack = self.n64_repack
+        canonical_presplit = self.canonical_presplit
 
         def _launch():
             if self.is_trellis_p8:
@@ -790,7 +930,7 @@ class TieredMoeRuntime:
                     atoms_per_expert, atom_bytes, sfb_bytes,
                     self.layout.b_w1, self.layout.b_w2,
                     self.config.hidden_size, i_atom, n64_repack,
-                    self.comp_slot_expected,
+                    self.comp_slot_expected, canonical_presplit,
                 )
 
         with torch.cuda.stream(stream):
@@ -1157,17 +1297,27 @@ class TieredMoeAttachment:
         *,
         model_tag: str,
         hub_cache: Path | str | None = None,
+        world_size: int | None = None,
     ) -> Any:
         """Resolve predictor mode and download pinned Hugging Face weights once before rank launch."""
         if params is None or not params.enabled:
             return params
-        mode = params.resolved_predictor_mode() if hasattr(params, "resolved_predictor_mode") else params.predictor_mode
+        mode = (
+            params.resolved_predictor_mode(world_size=world_size)
+            if hasattr(params, "resolved_predictor_mode")
+            else params.predictor_mode
+        )
         effective_tag = model_tag or getattr(params, "default_predictor_model", None)
+        fetch_knapsack = bool(
+            hasattr(params, "uses_default_knapsack")
+            and params.uses_default_knapsack(world_size=world_size)
+        )
         weights_path = resolve_predictor_weights(
             mode,
             params.predictor_weights,
             model_tag=effective_tag,
             hub_cache=hub_cache,
+            include_default_knapsack=fetch_knapsack,
         )
         updates: dict[str, Any] = {
             "predictor_mode": mode,
@@ -1284,6 +1434,61 @@ class TieredMoeAttachment:
             return f"sha256:{hashlib.sha256(f'{resolved}:{checkpoint_key_salt}'.encode()).hexdigest()[:16]}"
         return resolved
 
+    @staticmethod
+    def _manifest_has_preencoded_mxfp4_csf(manifest: Any) -> bool:
+        """Return True when ``manifest`` metadata indicates pre-encoded MXFP4 CSF (``w31``) experts.
+
+        Inspects only already-loaded safetensors headers and ``config.json`` without reading or
+        hashing any shard payload bytes.
+        """
+        if manifest is None:
+            return False
+        tensors = getattr(manifest, "tensors", None)
+        tensor_names = tensors.keys() if isinstance(tensors, Mapping) else ()
+        has_csf32_tensor = False
+        for name in tensor_names:
+            if not isinstance(name, str):
+                continue
+            if name.endswith((".mxfp4_csf_fixed", ".mxfp4_csf_exceptions")):
+                return True
+            if name.endswith(".csf32_bases"):
+                has_csf32_tensor = True
+        metadata_path = getattr(manifest, "metadata_path", None)
+        if metadata_path is not None:
+            cfg_path = Path(metadata_path) / "config.json"
+            if cfg_path.is_file():
+                try:
+                    raw = json.loads(cfg_path.read_text())
+                except Exception:
+                    raw = None
+                if isinstance(raw, Mapping):
+                    text_cfg = raw.get("text_config")
+                    for qcfg in (
+                        raw.get("quantization_config"),
+                        text_cfg.get("quantization_config") if isinstance(text_cfg, Mapping) else None,
+                    ):
+                        if not isinstance(qcfg, Mapping):
+                            continue
+                        if str(qcfg.get("quant_method", "")).lower() == "mxfp4_csf":
+                            return True
+                        is_mxfp4_cfg = (
+                            str(qcfg.get("format", "")).lower() == "mxfp4-pack-quantized"
+                            or str(qcfg.get("scale_fmt", "")).lower() == "ue8m0"
+                            or (
+                                str(qcfg.get("expert_dtype", "")).lower() == "fp4"
+                                and qcfg.get("weight_block_size") == [32, 32]
+                            )
+                        )
+                        if is_mxfp4_cfg:
+                            encoding = qcfg.get("weight_scale_encoding")
+                            if (
+                                (isinstance(encoding, str) and encoding.lower().startswith("csf"))
+                                or bool(getattr(manifest, "compressed_scales", None))
+                                or has_csf32_tensor
+                            ):
+                                return True
+        return False
+
     @classmethod
     def configure(
         cls,
@@ -1301,6 +1506,7 @@ class TieredMoeAttachment:
         manifest: Any = None,
         group: Any = None,
         checkpoint_key_salt: str | None = None,
+        external_experts: bool = False,
         s_active_decode: int = 64,
         s_active_prefill: int = 64,
         max_decode_tokens: int = 8,
@@ -1318,6 +1524,14 @@ class TieredMoeAttachment:
         )
         if not needs_extents:
             return cls(params)
+        if not external_experts and cls._manifest_has_preencoded_mxfp4_csf(manifest):
+            if params.enabled:
+                raise ValueError("tiered MoE offload does not support pre-encoded MXFP4 CSF checkpoints")
+            if lcm_shards is not None and lcm_shards > 1:
+                # Pre-encoded MXFP4 CSF checkpoints use w13_layout="w31" and cannot share canonical
+                # w13 atoms; fall back to unshared resident weights before hashing checkpoint shards.
+                return cls(params)
+            raise ValueError("shared slab extents do not support pre-encoded MXFP4 CSF checkpoints")
         checkpoint_key = cls._resolve_checkpoint_key(
             checkpoint_key=checkpoint_key,
             manifest=manifest,
@@ -1359,13 +1573,22 @@ class TieredMoeAttachment:
                 slab_packer=TieredExpertExtentPacker(cfg, lcm_shards=lcm_shards),
                 kernel_cache=kernel_cache,
             )
-        mode = params.resolved_predictor_mode() if hasattr(params, "resolved_predictor_mode") else params.predictor_mode
+        mode = (
+            params.resolved_predictor_mode(world_size=world_size)
+            if hasattr(params, "resolved_predictor_mode")
+            else params.predictor_mode
+        )
         effective_tag = model_tag or getattr(params, "default_predictor_model", None) or ""
+        fetch_knapsack = bool(
+            hasattr(params, "uses_default_knapsack")
+            and params.uses_default_knapsack(world_size=world_size)
+        )
         weights_path = resolve_predictor_weights(
             mode,
             params.predictor_weights,
             model_tag=effective_tag or None,
             hub_cache=hub_cache,
+            include_default_knapsack=fetch_knapsack,
         )
         safe_key = checkpoint_key.replace(":", "-") if checkpoint_key else None
         default_subdir = f"{effective_tag}-{safe_key}" if safe_key else effective_tag
@@ -1406,15 +1629,24 @@ class TieredMoeAttachment:
         *,
         lcm_shards: int | None = None,
         model_tag: str | None = None,
+        world_size: int | None = None,
     ) -> dict[str, str]:
         """Return deterministic forward-cache identity fields when offloading is enabled."""
         if params is None or not params.enabled:
             return {}
-        mode = params.resolved_predictor_mode() if hasattr(params, "resolved_predictor_mode") else params.predictor_mode
+        mode = (
+            params.resolved_predictor_mode(world_size=world_size)
+            if hasattr(params, "resolved_predictor_mode")
+            else params.predictor_mode
+        )
         weights_id = str(params.predictor_weights) if params.predictor_weights is not None else ""
-        if not weights_id and mode == "learned":
+        fetch_knapsack = bool(
+            hasattr(params, "uses_default_knapsack")
+            and params.uses_default_knapsack(world_size=world_size)
+        )
+        if not weights_id and (mode == "learned" or fetch_knapsack):
             default_tag = model_tag or getattr(params, "default_predictor_model", None)
-            if default_tag:
+            if default_tag and (mode == "learned" or default_tag in DEFAULT_PREDICTOR_MODELS):
                 weights_id = (
                     f"{DEFAULT_PREDICTOR_REPOSITORY}@{default_predictor_revision(default_tag)}:"
                     f"{default_tag}/model.safetensors"
@@ -1430,7 +1662,10 @@ class TieredMoeAttachment:
     def identity_fields(self) -> dict[str, str]:
         lcm_shards = None if self.config is None else self.config.lcm_shards
         model_tag = None if self.config is None else (self.config.model_tag or None)
-        fields = self.identity_fields_for(self.params, lcm_shards=lcm_shards, model_tag=model_tag)
+        world_size = None if self.config is None else self.config.world_size
+        fields = self.identity_fields_for(
+            self.params, lcm_shards=lcm_shards, model_tag=model_tag, world_size=world_size,
+        )
         if not fields:
             return fields
         layout = self.canonical_w4a8_layout
@@ -1448,6 +1683,20 @@ class TieredMoeAttachment:
                 if trellis_layout.lcm_shards > 1:
                     fields["tiered_moe_lcm_shards"] = str(int(trellis_layout.lcm_shards))
                 fields["tiered_moe_atoms_per_expert"] = str(int(trellis_layout.atoms_per_expert))
+        active_layout = layout or (None if self.packer is None else getattr(self.packer, "layout", None))
+        if active_layout is not None:
+            from hyperflare_recipes.components.weights import (
+                W4A8_WEIGHT_PACK_STANDARD,
+                normalize_w4a8_weight_pack,
+            )
+
+            weight_pack = normalize_w4a8_weight_pack(getattr(active_layout, "weight_pack", None))
+            if weight_pack != W4A8_WEIGHT_PACK_STANDARD:
+                fields["tiered_moe_weight_pack"] = weight_pack
+        if self.packer is not None and self.packer.layout is not None and self.packer.layout.csf_resident_scales:
+            fields["tiered_moe_csf_resident"] = "1"
+            if int(self.packer.layout.csf_destination) != 0:
+                fields["tiered_moe_csf_destination"] = str(int(self.packer.layout.csf_destination))
         return fields
 
     def bind_weights(
@@ -1480,6 +1729,31 @@ class TieredMoeAttachment:
                     raise ValueError(
                         f"expected {self.config.num_layers} resident MoE layers in weights, found {len(resident)}"
                     )
+                if (
+                    self.slab_packer.lcm_shards is not None
+                    and self.slab_packer.lcm_shards > 1
+                    and resident
+                ):
+                    from .packer import _is_mxfp4_layer, _is_w4a8_mxfp4_layer, _trellismx_p8_runtime
+
+                    def _is_non_canonical_mxfp4_csf(experts: fused_moe.PreparedExperts) -> bool:
+                        if _trellismx_p8_runtime(experts) is not None:
+                            return False
+                        impl = getattr(experts, "_impl", None)
+                        return (
+                            impl is not None
+                            and getattr(impl, "nvfp4_csf", None) is not None
+                            and _is_mxfp4_layer(impl)
+                            and not _is_w4a8_mxfp4_layer(impl, allow_missing_sfb=True)
+                        )
+
+                    if any(_is_non_canonical_mxfp4_csf(experts) for experts in resident):
+                        # Pre-encoded MXFP4 CSF checkpoints (for example w13_layout="w31")
+                        # cannot share canonical w13 MXFP4 atoms; fall back cleanly to unshared
+                        # resident weights rather than failing after loading all layers.
+                        self.slab_packer.close()
+                        self.slab_packer = None
+                        return None
                 for layer_idx, experts in enumerate(resident):
                     self.slab_packer.attach_resident_layer(layer_idx, experts)
                 self.slab_packer.finalize()

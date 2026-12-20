@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import gc
 import hashlib
 import json
@@ -17,6 +16,7 @@ from typing import Any
 import torch
 
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.paged_resume import PreparedResume
@@ -1184,6 +1184,7 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         width = max((w for _, w, _ in config.speculative_round_shapes), default=1)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + width), device=device)
+        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame, shard=shard)
 
         identity_payload = {
             "text": model.text.__dict__ | {"local_layers": sorted(model.text.local_layers)},
@@ -1480,9 +1481,7 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
     gc.collect()
     torch.cuda.empty_cache()
 
-    transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
-    with phase(progress, "Prepare and tune SM103 kernels") as stage, transient:
+    with phase(progress, "Prepare and tune SM103 kernels") as stage, core_storage.transient():
         free_b, total_b = torch.cuda.mem_get_info(device)
         if progress is not None:
             progress(f"GB300 free before session.tune: {free_b / (1 << 30):.2f} / {total_b / (1 << 30):.2f} GiB")
@@ -1611,6 +1610,7 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
         buffers=buffers,
         signatures={name: signatures[name] for name in graphs},
         max_active=config.max_active,
+        grammar_delivery=grammar_delivery,
         completion_token_capacity=config.completion_token_capacity,
         session=session,
         server_config=server_config,

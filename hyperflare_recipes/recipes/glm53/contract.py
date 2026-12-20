@@ -4,6 +4,7 @@
 
 """Prepared graph inputs, continuation storage, and frontend syntax."""
 
+from hyperflare_recipes.components.steering import bind_steering_contract
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
@@ -29,10 +30,34 @@ def checkpoint_encoding(name, dtype, shape):
     return c.default_field_encoding(name, dtype, shape)
 
 
+def mla_history_regions(buffers, layers, *, page_tokens: int, replicated: bool):
+    """Register GLM-5.3 paged latent and C4 index regions.
+
+    Without decode context parallelism, every tensor-parallel rank writes identical
+    records into each plane; under context parallelism, ranks own disjoint token
+    groups so planes must remain per-rank.
+    """
+    from .mla import MLAState
+
+    if type(replicated) is not bool:
+        raise ValueError("MLA history region replicated flag must be a bool")
+    cache_regions = []
+    for layer, value in enumerate(layers):
+        if isinstance(value, MLAState):
+            cache_regions.append(c.history_region(
+                buffers, f"cache.{layer}.latent", value.cache.view(-1, 4, 64, 528),
+                p.PAGED_LATENT, tokens_per_record=page_tokens // 256, replicated=replicated))
+            cache_regions.append(c.history_region(
+                buffers, f"cache.{layer}.index", value.index.cache,
+                p.PAGED_LATENT, tokens_per_record=page_tokens // 64, replicated=replicated))
+    return cache_regions
+
+
 def prepare(signatures, buffers, pool, *, page_tokens, draft_lag, rows=1, embedding_tables=(), regions=(),
-            image_slots=4):
+            image_slots=4, steering: bool = False):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
     inputs["vision"] = c.vision_inputs({field for s in signatures.values() if s.kind == "vision" for field in s.inputs})
+    core_parameters = bind_steering_contract(inputs, enabled=steering)
     vision = None
     frontend = FRONTEND
     if any(s.kind == "vision" for s in signatures.values()):
@@ -52,4 +77,4 @@ def prepare(signatures, buffers, pool, *, page_tokens, draft_lag, rows=1, embedd
             *([dict(buffer="draft_page_tables", page_offset=1)] if "draft_page_tables" in buffers else [])],
         codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=checkpoint_encoding),
         regions=[dict(kind=p.CONTINUATION_STATE, storage=continuation, tokens_per_record=1, window_tokens=0), *regions],
-        graphs=graphs, vision=vision, frontend=frontend)
+        graphs=graphs, vision=vision, frontend=frontend, core_parameters=core_parameters)

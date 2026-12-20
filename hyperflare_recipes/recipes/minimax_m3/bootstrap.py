@@ -3,7 +3,6 @@
 
 """Prepare TP4 MiniMax M3 target graphs with bounded history backing."""
 
-import contextlib
 import hashlib
 import json
 from dataclasses import dataclass, field, replace
@@ -16,6 +15,7 @@ import torch
 from ignition.components.capacity import (batch_capacities, prefill_capacities, request_capacity,
     image_capacity, speculative_shapes, speculative_token_capacity, serving_modes)
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
@@ -250,11 +250,33 @@ def _prepare_speculation_catalog(config, owner_for, *, add, buffers, confidence,
         )
 
 
+def _server_config(*, identity, config, pages, state_rows, snapshots, frontend, assets, model_contract):
+    server_config = dict(identity=identity, model_id=RECIPE.served_model_name, max_sequence_tokens=config.context,
+        prefill_chunk_size=config.prefill_chunk_size, pages=pages, state_rows=state_rows, snapshots=snapshots,
+        page_tokens=PAGE_TOKENS, frontend=frontend, assets=assets,
+        sampling_defaults=RECIPE.sampling_defaults.as_dict(),
+        model_contract=model_contract)
+    if config.dspark:
+        server_config.update(speculative_widths=config.speculative_widths,
+            speculative_fixed_width=config.speculative_fixed_width,
+            speculative_token_capacity=speculative_token_capacity(config.max_active, max(config.speculative_widths),
+                config.speculative_token_capacity))
+    return server_config
+
+
+def _speculation_memory(config, shapes, packed_shapes):
+    report = dict(draft_prefix_selection=config.draft_prefix_selection, speculative_shapes=shapes)
+    if config.dspark:
+        report.update(packed_speculative_shapes=packed_shapes,
+            speculative_graph_budget=config.speculative_graph_budget,
+            packed_speculative_graphs=len(packed_shapes))
+    return report
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     from .frontend import FRONTEND, prepare as prepare_frontend, runtime_assets
-    from .recipe import RECIPE
 
     snapshot = Path(snapshot).resolve()
     shard = TensorParallelShard(rank, len(config.devices))
@@ -272,8 +294,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     release_unused()
     if config.context > weights.config.text["max_position_embeddings"]:
         raise ValueError("prepared context exceeds the checkpoint's rotary position extent")
-    transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
     layout = continuation_layout(weights.config, shard)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if snapshots < 1:
@@ -306,6 +326,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         frame = torch.zeros(1, dtype=torch.int32, device=device)
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
+        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame, shard=shard)
         coordinator = CollectivePreparation(group)
         if coordinator.spans_hosts:
             sample_rows = max(decode_samples, draft_tokens)
@@ -502,7 +523,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     for owner in (*declaration_owners, *((speculation,) if speculation is not None else ())):
         owner.scratch = owner.draft_scratch = None
     declaration_owners.clear()
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     arena.release_preparation()
@@ -527,20 +548,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     frontend = prepare_frontend(snapshot)
     if not config.vision:
         frontend.pop("image", None)
-    server_config = dict(identity=identity, model_id=RECIPE.served_model_name, max_sequence_tokens=config.context,
-        prefill_chunk_size=config.prefill_chunk_size, pages=pages, state_rows=state_rows, snapshots=snapshots,
-        page_tokens=PAGE_TOKENS, frontend=frontend, assets=assets,
-        sampling_defaults=RECIPE.sampling_defaults.as_dict(),
+    server_config = _server_config(identity=identity, config=config, pages=pages, state_rows=state_rows,
+        snapshots=snapshots, frontend=frontend, assets=assets,
         model_contract=(prepare_contract(signatures, buffers, pool, vocabulary=vocabulary,
             frontend=FRONTEND, image_slots=config.image_concurrency, dspark=config.dspark)
             if selected is None else None))
-    if config.dspark:
-        server_config.update(speculative_widths=config.speculative_widths,
-            speculative_fixed_width=config.speculative_fixed_width,
-            speculative_token_capacity=speculative_token_capacity(config.max_active, max(config.speculative_widths),
-                config.speculative_token_capacity), packed_verification=config.packed_verification,
-            draft_prefix_selection=config.draft_prefix_selection,
-            packed_speculative_shapes=packed_shapes, speculative_graph_budget=config.speculative_graph_budget)
     free, total = torch.cuda.mem_get_info(device)
     memory = dict(rank=rank, world_size=shard.world_size, device=config.devices[rank],
         weights_bytes=weights.allocated_bytes, mapped_host_bytes=0, offloaded_bytes=0,
@@ -553,7 +565,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         private_buffer_bytes=0, graphs=len(graphs), prefill_capacities=prefills,
         free_device_bytes=free, total_device_bytes=total, allocated_tensor_bytes=torch.cuda.memory_allocated(device),
         reserved_tensor_bytes=torch.cuda.memory_reserved(device), headroom_bytes=config.headroom_bytes,
-        tuning=tuning, compiled_decoder=config.compile_decoder, speculative_shapes=shapes)
+        tuning=tuning, compiled_decoder=config.compile_decoder,
+        **_speculation_memory(config, shapes, packed_shapes))
     channels = tuple(dict.fromkeys(channel for channel in (collective, prefill_collective, vision_collective,
         vocabulary_collective, embedding_collective) if channel is not None))
     disposable = []
@@ -570,7 +583,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             disposable.append(forward.encoder.scratch_tensors())
     return PreparedModel(rebuild_weights=declare_weights(weights, components=("embedding", "norm", "head", "draft", "vision")),
         device=config.devices[rank], graphs=graphs, buffers=buffers, signatures={name: signatures[name] for name in graphs},
-        max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
+        max_active=config.max_active, grammar_delivery=grammar_delivery, session=session, server_config=server_config, memory_report=memory,
         forwards={name: compiled.get(name, forwards[name]) for name in graphs},
         export_zero_ranges=(*storage_ranges(disposable), *completion.zero_ranges()),
         resources=(weights, pool, requests, inputs, admission, commands, completion, forwards, arena, session, compiled, stream, graph_pool, coordinator,

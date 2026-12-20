@@ -200,6 +200,28 @@ def test_pinned_checkpoint_metadata_rejects_precision_and_non_square_shape_error
         validate_metadata(replace(manifest, tensors=tensors), config.draft)
 
 
+def test_qad_plan_reserves_only_the_selected_proposal_head(target):
+    from ignition import planning
+
+    model = resolve("qwen3.8-27b-qad")
+    base = model.recipe.parameters
+    gpu = planning.Gpu(0, "SM120", "GPU-0", 48 << 30, 32 << 30, (12, 0))
+
+    def plan(head):
+        params = replace(
+            base, max_concurrency=1, vision=replace(base.vision, language_model_only=True),
+            draft_quantization=replace(base.draft_quantization, draft_head_quantization=head),
+        )
+        return planning.fit(model.recipe, model.checkpoint, (gpu,), parameters=params, reserve_bytes=0)
+
+    shared, nvfp4, mxfp8 = plan(None), plan("nvfp4"), plan("mxfp8")
+    # With 32 GiB free, the target and draft fit only if they share the BF16 head.
+    assert shared.fits and not nvfp4.fits and not mxfp8.fits
+    elements = target.vocabulary * target.hidden
+    assert nvfp4.weights_bytes - shared.weights_bytes == elements // 2 + elements // 16 + 4
+    assert mxfp8.weights_bytes - shared.weights_bytes == elements + 2 * (elements // 32)
+
+
 @pytest.mark.parametrize("online", [False, True])
 @pytest.mark.parametrize("head", [None, "mxfp8", "nvfp4"])
 def test_qad_precision_options_reach_preparation_plan(online, head):
@@ -301,3 +323,58 @@ def test_continuation_rejects_unsupported_verification_capacity(config, width):
 
     with pytest.raises(ValueError, match="verification capacity"):
         continuation_layout(config, mtp=True, verification_width=width)
+
+
+def test_qwen38_dense_prepare_resolves_draft_snapshot(tmp_path, monkeypatch):
+    import contextlib
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.components import model as model_mod
+    from hyperflare_recipes.recipes.qwen38_dense import bootstrap
+
+    class _StopAfterLoad(RuntimeError):
+        pass
+
+    model_snapshot = tmp_path / "qwen38_dense_model"
+    model_snapshot.mkdir()
+    draft_real = tmp_path / "draft_real"
+    draft_real.mkdir()
+    draft_link = tmp_path / "draft_link"
+    draft_link.symlink_to(draft_real)
+
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download",
+        lambda *a, **kw: pytest.fail("single-rank preparation must not download from Hub"),
+    )
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _d: None)
+
+    validated = []
+    monkeypatch.setattr(
+        model_mod,
+        "validate_max_position_embeddings",
+        lambda path, context, **kw: validated.append(Path(path)),
+    )
+    inspected = []
+    monkeypatch.setattr(
+        bootstrap,
+        "inspect_indexed_checkpoint",
+        lambda path: (inspected.append(Path(path)), SimpleNamespace(shards=()))[1],
+    )
+    loaded = []
+
+    def fake_load(*a, draft_snapshot=None, **kw):
+        loaded.append(draft_snapshot)
+        raise _StopAfterLoad()
+
+    monkeypatch.setattr(bootstrap.ModelWeights, "load", staticmethod(fake_load))
+
+    config = bootstrap.PreparationConfig(draft_snapshot=draft_link)
+    storage = SimpleNamespace(transient=lambda: contextlib.nullcontext())
+
+    with pytest.raises(_StopAfterLoad):
+        bootstrap.prepare(model_snapshot, config, core_storage=storage)
+
+    expected = draft_real.resolve()
+    assert validated == [model_snapshot.resolve(), expected]
+    assert inspected == [model_snapshot.resolve(), expected]
+    assert loaded == [expected]

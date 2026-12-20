@@ -186,7 +186,7 @@ def test_inspect_replacement_fails_closed_for_non_nvfp4_mixed_and_empty_qlayers(
         )
 
 
-def test_validate_and_preparation_config_reject_sm103_and_tiered_offload():
+def test_validate_and_preparation_config_csf_sm103_rejection_and_offload_a16():
     csf_params = replace(
         QWEN4_35B_RECIPE.parameters,
         max_concurrency=1,
@@ -211,15 +211,20 @@ def test_validate_and_preparation_config_reject_sm103_and_tiered_offload():
         world_size=1,
         gpus=(_gpu((12, 0), gib=32),),
     )
-    with pytest.raises(UsageError, match="tiered MoE offload"):
-        offload_csf.validate(ctx_sm120)
+    offload_csf.validate(ctx_sm120)
+    offload_csf_a16 = replace(offload_csf, force_moe_decode_a16=True)
+    offload_csf_a16.validate(ctx_sm120)
 
-    with pytest.raises(ValueError, match="tiered MoE offload"):
-        PreparationConfig(
-            parameters=replace(offload_csf, speculation=None),
-            geometry=QWEN4_35B_GEOMETRY,
-            snapshot_budget_bytes=256 << 20,
-        )
+    PreparationConfig(
+        parameters=replace(offload_csf, speculation=None),
+        geometry=QWEN4_35B_GEOMETRY,
+        snapshot_budget_bytes=256 << 20,
+    )
+    PreparationConfig(
+        parameters=replace(offload_csf_a16, speculation=None),
+        geometry=QWEN4_35B_GEOMETRY,
+        snapshot_budget_bytes=256 << 20,
+    )
 
     with pytest.raises(ValueError, match="expert scale compression"):
         PreparationConfig(
@@ -237,15 +242,6 @@ def test_model_weights_load_and_loader_init_guards(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
     with pytest.raises(ValueError, match="SM120/121"):
         ModelWeights.load(SimpleNamespace(), torch.device("cuda:0"), expert_scale_compression="csf")
-
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
-    with pytest.raises(ValueError, match="tiered MoE offload"):
-        ModelWeights.load(
-            SimpleNamespace(),
-            torch.device("cuda:0"),
-            expert_scale_compression="csf",
-            tiered_packer=object(),
-        )
 
     with pytest.raises(ValueError, match="None or .csf."):
         QwenWeightLoader(
@@ -284,7 +280,9 @@ def test_model_weights_load_allocates_and_shares_one_scale_scratch(monkeypatch):
 
     class FakeLoader:
         def __init__(self, manifest, device, *, progress=None, shard=None,
-                     force_moe_decode_a16=False, expert_scale_compression=None):
+                     force_moe_decode_a16=False, expert_scale_compression=None,
+                     online_mxfp8=False, language_model_only=False):
+            del online_mxfp8, language_model_only
             loader_compressions.append(expert_scale_compression)
 
         def __enter__(self):
@@ -295,6 +293,9 @@ def test_model_weights_load_allocates_and_shares_one_scale_scratch(monkeypatch):
 
         def load_tensors(self, paths, extents=None, *, temporary=False):
             return [torch.zeros(1) for _ in paths]
+
+        def load_linear(self, prefix, *, rows=None, columns=None, temporary=False):
+            return torch.zeros(1)
 
         def load_gdn_projections(self, prefix, **kwargs):
             return {"gdn": prefix}

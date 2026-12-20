@@ -21,7 +21,16 @@ import uuid
 import torch
 
 from b12x.moe import fused_moe
-from hyperflare_recipes.components.tiered_moe.ops import temporary_expert_loading
+from hyperflare_recipes.components.tiered_moe.ops import (
+    require_nvfp4_w1_rows,
+    temporary_expert_loading,
+)
+from hyperflare_recipes.components.weights import (
+    W4A8_WEIGHT_PACK_STANDARD,
+    expert_w4a8_weight_pack,
+    normalize_w4a8_weight_pack as _normalize_w4a8_weight_pack,
+    retained_storage_context,
+)
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -367,6 +376,72 @@ def _w4a8_n64_perm_indices(size_n: int, group_rows: int, q_cols: int) -> tuple[t
     return fwd_idx, inv_idx
 
 
+def _layer_w4a8_weight_pack(impl: Any) -> str:
+    return expert_w4a8_weight_pack(impl) or W4A8_WEIGHT_PACK_STANDARD
+
+
+def _apply_w4a8_canonical_lane_u32(words_c4: torch.Tensor) -> torch.Tensor:
+    """Apply canonical ``[4c..4c+3, 16+4c..16+4c+3]`` lane alignment along axis -2 (size 4)."""
+    u = words_c4.to(torch.int64) & 0xFFFFFFFF
+    w0 = u[..., 0, :]
+    w1 = u[..., 1, :]
+    w2 = u[..., 2, :]
+    w3 = u[..., 3, :]
+    c0 = (w0 & 0xFFFF) | ((w2 & 0xFFFF) << 16)
+    c1 = ((w0 >> 16) & 0xFFFF) | (((w2 >> 16) & 0xFFFF) << 16)
+    c2 = (w1 & 0xFFFF) | ((w3 & 0xFFFF) << 16)
+    c3 = ((w1 >> 16) & 0xFFFF) | (((w3 >> 16) & 0xFFFF) << 16)
+    stacked = torch.stack((c0, c1, c2, c3), dim=-2)
+    return torch.where(stacked >= 0x80000000, stacked - 0x100000000, stacked).to(torch.int32)
+
+
+def _invert_w4a8_canonical_lane_u32(words_c4: torch.Tensor) -> torch.Tensor:
+    """Invert :func:`_apply_w4a8_canonical_lane_u32` along axis -2 (size 4)."""
+    u = words_c4.to(torch.int64) & 0xFFFFFFFF
+    c0 = u[..., 0, :]
+    c1 = u[..., 1, :]
+    c2 = u[..., 2, :]
+    c3 = u[..., 3, :]
+    w0 = (c0 & 0xFFFF) | ((c1 & 0xFFFF) << 16)
+    w1 = (c2 & 0xFFFF) | ((c3 & 0xFFFF) << 16)
+    w2 = ((c0 >> 16) & 0xFFFF) | (((c1 >> 16) & 0xFFFF) << 16)
+    w3 = ((c2 >> 16) & 0xFFFF) | (((c3 >> 16) & 0xFFFF) << 16)
+    stacked = torch.stack((w0, w1, w2, w3), dim=-2)
+    return torch.where(stacked >= 0x80000000, stacked - 0x100000000, stacked).to(torch.int32)
+
+
+def _apply_w4a8_nibble_split_u32(words: torch.Tensor) -> torch.Tensor:
+    """Permute every int32 word's 8 FP4 nibbles ``[n0..n7] -> [n0,n4,n1,n5,n2,n6,n3,n7]``."""
+    u = words.to(torch.int64) & 0xFFFFFFFF
+    out = (
+        (u & 0x0000000F)
+        | ((u & 0x000000F0) << 4)
+        | ((u & 0x00000F00) << 8)
+        | ((u & 0x0000F000) << 12)
+        | ((u & 0x000F0000) >> 12)
+        | ((u & 0x00F00000) >> 8)
+        | ((u & 0x0F000000) >> 4)
+        | (u & 0xF0000000)
+    )
+    return torch.where(out >= 0x80000000, out - 0x100000000, out).to(torch.int32)
+
+
+def _invert_w4a8_nibble_split_u32(words: torch.Tensor) -> torch.Tensor:
+    """Invert :func:`_apply_w4a8_nibble_split_u32` (``[n0,n4,n1,n5,n2,n6,n3,n7] -> [n0..n7]``)."""
+    u = words.to(torch.int64) & 0xFFFFFFFF
+    out = (
+        (u & 0x0000000F)
+        | ((u & 0x00000F00) >> 4)
+        | ((u & 0x000F0000) >> 8)
+        | ((u & 0x0F000000) >> 12)
+        | ((u & 0x000000F0) << 12)
+        | ((u & 0x0000F000) << 8)
+        | ((u & 0x00F00000) << 4)
+        | (u & 0xF0000000)
+    )
+    return torch.where(out >= 0x80000000, out - 0x100000000, out).to(torch.int32)
+
+
 def repack_w4a8_weight(
     logical: torch.Tensor,
     *,
@@ -374,8 +449,10 @@ def repack_w4a8_weight(
     size_k: int,
     n64_repack: bool,
     group_rows: int | None = None,
+    weight_pack: str = "standard",
 ) -> torch.Tensor:
     """Repack logical MXFP4 ``[E, size_n, size_k // 2]`` uint8 into b12x W4A8 int32 storage."""
+    resolved_pack = _normalize_w4a8_weight_pack(weight_pack)
     if type(size_n) is not int or size_n <= 0:
         raise ValueError(f"size_n must be a positive integer, got {size_n!r}")
     if type(size_k) is not int or size_k <= 0 or size_k % 8 != 0:
@@ -394,7 +471,14 @@ def repack_w4a8_weight(
         fwd_idx, _ = _w4a8_n64_perm_indices(size_n, g_rows, q_cols)
         if fwd_idx.device != src_i32.device:
             fwd_idx = fwd_idx.to(device=src_i32.device)
-        return src_i32.reshape(E, size_n * q_cols).index_select(1, fwd_idx).contiguous()
+        out = src_i32.reshape(E, size_n * q_cols).index_select(1, fwd_idx).contiguous()
+        if resolved_pack == "canonical_presplit":
+            # Every (group, nt, kt, k32, n32) block has inner shape (r8=8, cgrp=4, n8=4).
+            out_c4 = out.reshape(E, -1, 4, 4)
+            out_c4 = _apply_w4a8_canonical_lane_u32(out_c4)
+            out_c4 = _apply_w4a8_nibble_split_u32(out_c4)
+            out = out_c4.reshape(E, size_n * q_cols).contiguous()
+        return out
 
     nt = -(-size_n // 256)
     kt = -(-size_k // 128)
@@ -402,7 +486,7 @@ def repack_w4a8_weight(
     padded_k_words = kt * 16
     if padded_n == size_n and padded_k_words == q_cols:
         padded = src_i32
-    elif group_rows is not None and padded_n != size_n:
+    elif group_rows not in (None, size_n) and padded_n != size_n:
         half_rows = int(group_rows)
         if half_rows <= 0 or size_n != 2 * half_rows:
             raise ValueError(f"gated RP tail requires size_n == 2 * group_rows, got {size_n} vs {half_rows}")
@@ -413,12 +497,11 @@ def repack_w4a8_weight(
     else:
         padded = torch.zeros((E, padded_n, padded_k_words), dtype=torch.int32, device=src_i32.device)
         padded[:, :size_n, :q_cols].copy_(src_i32)
-    return (
-        padded.reshape(E, nt, 8, 4, 8, kt, 4, 4)
-        .permute(0, 1, 5, 6, 2, 4, 7, 3)
-        .contiguous()
-        .reshape(E, nt, kt, 4, 8, 32, 4)
-    )
+    b_perm = padded.reshape(E, nt, 8, 4, 8, kt, 4, 4).permute(0, 1, 5, 6, 2, 4, 7, 3)
+    if resolved_pack == "canonical_presplit":
+        b_perm = _apply_w4a8_canonical_lane_u32(b_perm)
+        b_perm = _apply_w4a8_nibble_split_u32(b_perm)
+    return b_perm.contiguous().reshape(E, nt, kt, 4, 8, 32, 4)
 
 
 def unrepack_w4a8_weight(
@@ -428,8 +511,10 @@ def unrepack_w4a8_weight(
     size_k: int,
     n64_repack: bool,
     group_rows: int | None = None,
+    weight_pack: str = "standard",
 ) -> torch.Tensor:
     """Invert b12x W4A8 repacked int32 storage back to logical ``[E, size_n, size_k // 2]`` uint8."""
+    resolved_pack = _normalize_w4a8_weight_pack(weight_pack)
     if type(size_n) is not int or size_n <= 0:
         raise ValueError(f"size_n must be a positive integer, got {size_n!r}")
     if type(size_k) is not int or size_k <= 0 or size_k % 8 != 0:
@@ -447,10 +532,16 @@ def unrepack_w4a8_weight(
             raise ValueError(
                 f"N64 repacked weight word count {dst_i32.numel()} != expected {expected_words}"
             )
+        flat = dst_i32.reshape(E, size_n * q_cols)
+        if resolved_pack == "canonical_presplit":
+            flat_c4 = flat.reshape(E, -1, 4, 4)
+            flat_c4 = _invert_w4a8_nibble_split_u32(flat_c4)
+            flat_c4 = _invert_w4a8_canonical_lane_u32(flat_c4)
+            flat = flat_c4.reshape(E, size_n * q_cols).contiguous()
         _, inv_idx = _w4a8_n64_perm_indices(size_n, g_rows, q_cols)
-        if inv_idx.device != dst_i32.device:
-            inv_idx = inv_idx.to(device=dst_i32.device)
-        logical_i32 = dst_i32.reshape(E, size_n * q_cols).index_select(1, inv_idx).contiguous()
+        if inv_idx.device != flat.device:
+            inv_idx = inv_idx.to(device=flat.device)
+        logical_i32 = flat.index_select(1, inv_idx).contiguous()
         return logical_i32.view(torch.uint8).reshape(E, size_n, size_k // 2)
 
     nt = -(-size_n // 256)
@@ -460,13 +551,16 @@ def unrepack_w4a8_weight(
         raise ValueError(
             f"W4A8 RP repacked weight word count {dst_i32.numel()} != expected {expected_words}"
         )
+    dst_perm = dst_i32.reshape(E, nt, kt, 4, 8, 8, 4, 4)
+    if resolved_pack == "canonical_presplit":
+        dst_perm = _invert_w4a8_nibble_split_u32(dst_perm)
+        dst_perm = _invert_w4a8_canonical_lane_u32(dst_perm)
     logical_i32 = (
-        dst_i32.reshape(E, nt, kt, 4, 8, 8, 4, 4)
-        .permute(0, 1, 4, 7, 5, 2, 3, 6)
+        dst_perm.permute(0, 1, 4, 7, 5, 2, 3, 6)
         .contiguous()
         .reshape(E, nt * 256, kt * 16)
     )
-    if group_rows is not None and nt * 256 != size_n:
+    if group_rows not in (None, size_n) and nt * 256 != size_n:
         half_rows = int(group_rows)
         half_pad = -(-half_rows // 128) * 128
         logical_i32 = torch.cat(
@@ -485,14 +579,17 @@ def unrepack_w4a8_to_logical(
     hidden_size: int,
     intermediate_size: int,
     n64_repack: bool,
+    weight_pack: str = "standard",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Recover canonical logical ``(w3_up, w1_gate, w2_down)`` uint8 tensors from b12x W4A8 storage."""
+    resolved_pack = _normalize_w4a8_weight_pack(weight_pack)
     w13_u8 = unrepack_w4a8_weight(
         w13_rp,
         size_n=2 * intermediate_size,
         size_k=hidden_size,
         n64_repack=n64_repack,
         group_rows=intermediate_size,
+        weight_pack=resolved_pack,
     )
     w2_u8 = unrepack_w4a8_weight(
         w2_rp,
@@ -500,6 +597,7 @@ def unrepack_w4a8_to_logical(
         size_k=intermediate_size,
         n64_repack=n64_repack,
         group_rows=hidden_size,
+        weight_pack=resolved_pack,
     )
     return (
         w13_u8[:, :intermediate_size, :].contiguous(),
@@ -508,26 +606,40 @@ def unrepack_w4a8_to_logical(
     )
 
 
-def _is_w4a8_mxfp4_layer(impl: Any) -> bool:
-    """Return True when ``impl`` holds b12x MXFP4 ``w4a8_mx`` (``fp4_e8m0_k32``, ``w13``) repacked experts."""
+def _is_mxfp4_layer(impl: Any) -> bool:
+    """Return True when ``impl`` uses MXFP4 experts (``w4a8_mx`` / ``fp4_e8m0_k32``), regardless of ``w13_layout``."""
+    rep = getattr(impl, "representation", None)
+    rep_val = getattr(rep, "value", None) if rep is not None else None
+    plan = getattr(impl, "plan", None)
+    quant_mode = str(getattr(rep, "quant_mode", None) or getattr(plan, "quant_mode", None) or "").lower()
+    source_fmt = str(
+        getattr(rep_val, "source_format", None) or getattr(plan, "source_format", None) or ""
+    ).lower()
+    return quant_mode == "w4a8_mx" or source_fmt == "fp4_e8m0_k32"
+
+
+def _is_w4a8_mxfp4_layer(impl: Any, *, allow_missing_sfb: bool = False) -> bool:
+    """Return True when ``impl`` holds canonical-eligible b12x MXFP4 ``w4a8_mx`` (``fp4_e8m0_k32``, ``w13``) repacked experts."""
     rep = getattr(impl, "representation", None)
     if rep is None:
         return False
     rep_val = getattr(rep, "value", None)
     if rep_val is None:
         return False
-    quant_mode = str(getattr(rep, "quant_mode", "")).lower()
+    plan = getattr(impl, "plan", None)
+    quant_mode = str(getattr(rep, "quant_mode", None) or getattr(plan, "quant_mode", None) or "").lower()
     source_fmt = str(
-        getattr(rep_val, "source_format", getattr(getattr(impl, "plan", None), "source_format", ""))
+        getattr(rep_val, "source_format", None) or getattr(plan, "source_format", None) or ""
     ).lower()
-    w13_layout = str(getattr(getattr(impl, "plan", None), "w13_layout", "w13")).lower()
+    w13_layout = str(getattr(plan, "w13_layout", None) or "w13").lower()
+    required_attrs = ("w13_rp", "w2_rp") if allow_missing_sfb else ("w13_rp", "w2_rp", "w13_sfb", "w2_sfb")
     return (
         quant_mode == "w4a8_mx"
         and source_fmt == "fp4_e8m0_k32"
         and w13_layout == "w13"
         and all(
             isinstance(getattr(rep_val, attr, None), torch.Tensor)
-            for attr in ("w13_rp", "w2_rp", "w13_sfb", "w2_sfb")
+            for attr in required_attrs
         )
     )
 
@@ -693,6 +805,7 @@ def resolve_predictor_weights(
     *,
     model_tag: str | None = None,
     hub_cache: Path | str | None = None,
+    include_default_knapsack: bool = False,
 ) -> Path | None:
     """Resolve local or Hugging Face predictor weights into a local safetensors path.
 
@@ -702,8 +815,12 @@ def resolve_predictor_weights(
     - When ``predictor_weights`` is omitted and ``predictor_mode == "learned"``, fetches
       ``{model_tag}/model.safetensors`` from :data:`DEFAULT_PREDICTOR_REPOSITORY` at
       :data:`DEFAULT_PREDICTOR_REVISION`.
-    - When ``predictor_weights`` is omitted and ``predictor_mode`` is ``"direct"`` or
-      ``"none"``, returns ``None`` without network access.
+    - When ``predictor_weights`` is omitted and ``include_default_knapsack`` is true for a
+      model in :data:`DEFAULT_PREDICTOR_MODELS`, fetches the same pinned checkpoint so
+      demand-only (``none``) multi-GPU runs retain knapsack hot-expert placement without
+      loading ShadowRecur predictor tensors onto the GPU.
+    - When ``predictor_weights`` is omitted, ``include_default_knapsack`` is false, and
+      ``predictor_mode`` is ``"direct"`` or ``"none"``, returns ``None`` without network access.
     """
     if predictor_weights is not None:
         spec_str = str(predictor_weights)
@@ -720,12 +837,15 @@ def resolve_predictor_weights(
             cache_dir=None if hub_cache is None else str(hub_cache),
         )
         return Path(downloaded)
-    if predictor_mode == "learned":
-        if model_tag is None or model_tag not in DEFAULT_PREDICTOR_MODELS:
-            raise ValueError(
-                f"no published offload predictor for model {model_tag!r}; "
-                "pass --offload-predictor-weights PATH"
-            )
+    if predictor_mode == "learned" and (model_tag is None or model_tag not in DEFAULT_PREDICTOR_MODELS):
+        raise ValueError(
+            f"no published offload predictor for model {model_tag!r}; "
+            "pass --offload-predictor-weights PATH"
+        )
+    if (
+        predictor_mode == "learned"
+        or (include_default_knapsack and model_tag is not None and model_tag in DEFAULT_PREDICTOR_MODELS)
+    ):
         from huggingface_hub import hf_hub_download
 
         downloaded = hf_hub_download(
@@ -1061,7 +1181,7 @@ class _RepresentationSpec:
 
 @dataclass(frozen=True)
 class ExpertSlabLayout:
-    """Byte geometry of one 4 KiB-aligned packed 4-tensor b12x FP4 expert slab."""
+    """Byte geometry of one 4 KiB-aligned packed b12x FP4 expert slab (4-tensor, or 2-tensor with resident CSF scales)."""
 
     b_w1: int
     b_w2: int
@@ -1081,13 +1201,17 @@ class ExpertSlabLayout:
     template_impl_type: type
     template_rep_spec: _RepresentationSpec | None = None
     template_a4_prefill_scales: bool = False
+    template_w13_normalized: bool = False
     atoms_per_expert: int = 0
     atom_bytes: int = 0
     sfb_aligned_bytes: int = 0
     n64_repack: bool = False
+    weight_pack: str = "standard"
     i_atom: int = 0
     first_atom: int = 0
     lcm_shards: int = 0
+    csf_resident_scales: bool = False
+    csf_destination: int = 0
 
 
 @dataclass(frozen=True)
@@ -1185,10 +1309,10 @@ def _trellismx_p8_runtime(prepared: Any) -> Any | None:
     return None if attachment is None else getattr(attachment, "runtime", None)
 
 
-@weight_container(("a1_gscale", "w1_alphas", "a2_gscale", "w2_alphas"))
+@weight_container(("a1_gscale", "w1_alphas", "a2_gscale", "w2_alphas", "w1_csf", "w2_csf"))
 @dataclass(frozen=True)
 class OffloadedLayerScales:
-    """Tiny resident per-expert FP32 scales kept in VRAM (~8 KiB per layer).
+    """Resident per-expert FP32 scales (and optional resident NVFP4 CSF planes) kept in VRAM.
 
     Carries its MoE layer index and a private back-reference to the bound
     :class:`TieredMoeRuntime` so shared ``PreparedRoutedExperts`` dispatches
@@ -1205,6 +1329,8 @@ class OffloadedLayerScales:
     hidden_size: int
     intermediate_size: int
     layer: int = -1
+    w1_csf: torch.Tensor | None = None
+    w2_csf: torch.Tensor | None = None
 
     @property
     def runtime(self) -> TieredMoeRuntime | None:
@@ -1289,6 +1415,17 @@ class OffloadedTrellisLayer:
         object.__setattr__(self, "_sidecar_metadata", dict(metadata))
 
 
+def _validated_nvfp4_csf_destination(impl: Any, *, owner: str) -> int:
+    """Validate and return matching resident NVFP4 CSF scale destination (0 or 1)."""
+    d1 = int(getattr(impl.nvfp4_csf.first.scales, "destination", 0))
+    d2 = int(getattr(impl.nvfp4_csf.second.scales, "destination", 0))
+    if d1 != d2 or d1 not in (0, 1):
+        raise ValueError(
+            f"{owner} with resident NVFP4 CSF scales require matching destination in (0, 1), got {(d1, d2)}"
+        )
+    return d1
+
+
 class TieredExpertExtentPacker:
     """Streams one MoE layer at a time into 4 KiB-aligned external extent segments.
 
@@ -1363,11 +1500,11 @@ class TieredExpertExtentPacker:
         self._rank_old_gen_dir: Path | None = None
         self._rank_staging_dir: Path | None = None
         self._atom_recs_per_seg = 0
-        self._sfb_recs_per_seg = 0
+        self._sfb_recs_per_seg: int | None = None
         self._manifest_path = self.extents_dir / "extents_manifest.json"
         self._dir_path = self.extents_dir / "directory.bin"
         self._scales_path = self.extents_dir / "layer_scales.pt"
-        self._cached_scales_cpu: list[dict[str, torch.Tensor]] | None = None
+        self._cached_scales_cpu: list[dict[str, torch.Tensor] | None] | None = None
         self._scales_to_save: list[dict[str, torch.Tensor]] = []
         self._seg_paths: list[Path] = []
         self._seg_names: list[str] = []
@@ -1402,9 +1539,15 @@ class TieredExpertExtentPacker:
     def resident_zero_ranges(self) -> tuple[tuple[int, int], ...]:
         """Return ``(address, nbytes)`` ranges covering all attached resident MoE weight/scale buffers."""
         ranges: list[tuple[int, int]] = []
+        csf_resident = bool(self.layout is not None and self.layout.csf_resident_scales)
         for prepared, _, _ in self._resident_layers:
             impl = prepared._impl
-            for tensor in (impl.w1_fp4, impl.w2_fp4, impl.w1_blockscale, impl.w2_blockscale):
+            tensors = (
+                (impl.w1_fp4, impl.w2_fp4)
+                if (csf_resident or getattr(impl, "nvfp4_csf", None) is not None)
+                else (impl.w1_fp4, impl.w2_fp4, impl.w1_blockscale, impl.w2_blockscale)
+            )
+            for tensor in tensors:
                 ranges.append((int(tensor.data_ptr()), int(tensor.numel() * tensor.element_size())))
         for p8_rt, _, _ in self._resident_trellis_layers:
             for tensor in (p8_rt.w13_stream, p8_rt.w2_stream):
@@ -1415,6 +1558,9 @@ class TieredExpertExtentPacker:
         self,
         *,
         a4_prefill_scales: bool | None = None,
+        csf_resident_scales: bool | None = None,
+        csf_destination: int | None = None,
+        w13_normalized: bool | None = None,
     ) -> None:
         if self._cached_scales_cpu is not None or not self._scales_path.exists():
             return
@@ -1424,6 +1570,18 @@ class TieredExpertExtentPacker:
                 isinstance(loaded, dict)
                 and loaded.get("version") == SCALES_CACHE_VERSION
                 and (a4_prefill_scales is None or loaded.get("a4_prefill_scales") is a4_prefill_scales)
+                and (
+                    csf_resident_scales is None
+                    or bool(loaded.get("csf_resident_scales", False)) is bool(csf_resident_scales)
+                )
+                and (
+                    csf_destination is None
+                    or int(loaded.get("csf_destination", 0)) == int(csf_destination)
+                )
+                and (
+                    w13_normalized is None
+                    or bool(loaded.get("w13_normalized", False)) is bool(w13_normalized)
+                )
                 and loaded.get("num_experts") == self.config.num_experts
                 and isinstance(loaded.get("layers"), list)
                 and len(loaded["layers"]) == self.config.num_layers
@@ -1439,6 +1597,10 @@ class TieredExpertExtentPacker:
             meta = json.loads(self._manifest_path.read_text())
         except Exception:
             return False
+        try:
+            meta_weight_pack = _normalize_w4a8_weight_pack(meta.get("weight_pack"))
+        except (TypeError, ValueError):
+            return False
         if (
             meta.get("format", "single_slab_v1") != "single_slab_v1"
             or meta.get("num_layers") != self.config.num_layers
@@ -1451,6 +1613,10 @@ class TieredExpertExtentPacker:
             or meta.get("b_w2") != layout.b_w2
             or meta.get("b_w1s") != layout.b_w1s
             or meta.get("b_w2s") != layout.b_w2s
+            or bool(meta.get("csf_resident_scales", False)) != bool(layout.csf_resident_scales)
+            or int(meta.get("csf_destination", 0)) != int(layout.csf_destination)
+            or bool(meta.get("w13_normalized", False)) != bool(layout.template_w13_normalized)
+            or meta_weight_pack != _normalize_w4a8_weight_pack(layout.weight_pack)
         ):
             return False
         segs = [self.extents_dir / name for name in meta.get("segments", ())]
@@ -1463,8 +1629,16 @@ class TieredExpertExtentPacker:
             self._scales_path.exists()
             and meta.get("scales_version") == SCALES_CACHE_VERSION
             and meta.get("a4_prefill_scales") is layout.template_a4_prefill_scales
+            and bool(meta.get("csf_resident_scales", False)) == bool(layout.csf_resident_scales)
+            and int(meta.get("csf_destination", 0)) == int(layout.csf_destination)
+            and bool(meta.get("w13_normalized", False)) == bool(layout.template_w13_normalized)
         ):
-            self._load_cached_scales_if_present(a4_prefill_scales=layout.template_a4_prefill_scales)
+            self._load_cached_scales_if_present(
+                a4_prefill_scales=layout.template_a4_prefill_scales,
+                csf_resident_scales=layout.csf_resident_scales,
+                csf_destination=layout.csf_destination,
+                w13_normalized=layout.template_w13_normalized,
+            )
         self._seg_paths = segs
         raw_dir = self._dir_path.read_bytes()
         self._existing_dir_entries = [
@@ -1487,6 +1661,8 @@ class TieredExpertExtentPacker:
         return self._sfb_seg_dir / f"sfb_seg_{seg_idx:03d}.bin"
 
     def _expected_segment_record_counts(self, recs_per_seg: int) -> list[int]:
+        if recs_per_seg <= 0:
+            raise ValueError(f"recs_per_seg must be positive, got {recs_per_seg}")
         total = self.config.num_layers * self.config.num_experts
         counts: list[int] = []
         rem = total
@@ -1657,6 +1833,8 @@ class TieredExpertExtentPacker:
             or meta.get("b_w1s") != layout.b_w1s
             or meta.get("b_w2s") != layout.b_w2s
             or meta.get("a4_prefill_scales") is not layout.template_a4_prefill_scales
+            or bool(meta.get("w13_normalized", False)) != bool(layout.template_w13_normalized)
+            or bool(meta.get("csf_resident_scales", False)) != bool(layout.csf_resident_scales)
             or meta.get("scales_version") != SCALES_CACHE_VERSION
         ):
             return False
@@ -1710,6 +1888,8 @@ class TieredExpertExtentPacker:
                 and loaded.get("generation") == generation
                 and loaded.get("checkpoint_key") == self.config.checkpoint_key
                 and loaded.get("a4_prefill_scales") is layout.template_a4_prefill_scales
+                and bool(loaded.get("w13_normalized", False)) is bool(layout.template_w13_normalized)
+                and bool(loaded.get("csf_resident_scales", False)) is bool(layout.csf_resident_scales)
                 and loaded.get("num_experts") == self.config.num_experts
                 and isinstance(loaded.get("layers"), list)
                 and len(loaded["layers"]) == self.config.num_layers
@@ -1728,14 +1908,16 @@ class TieredExpertExtentPacker:
         impl: Any,
         w1: torch.Tensor,
         w2: torch.Tensor,
-        w1s: torch.Tensor,
-        w2s: torch.Tensor,
+        w1s: torch.Tensor | None,
+        w2s: torch.Tensor | None,
         b_w1: int,
         b_w2: int,
         b_w1s: int,
         b_w2s: int,
         rep_spec: _RepresentationSpec | None,
         template_a4_prefill_scales: bool = False,
+        template_w13_normalized: bool = False,
+        csf_resident: bool = False,
     ) -> ExpertSlabLayout:
         assert self.lcm_shards is not None and self.lcm_shards > 1
         M = self.lcm_shards
@@ -1771,32 +1953,50 @@ class TieredExpertExtentPacker:
                 f"canonical MXFP4 atom packing requires exact repacked weight size "
                 f"b_w1 + b_w2 ({b_w1 + b_w2}) == atoms_per_expert * atom_bytes ({C * atom_bytes})"
             )
-        sfb_aligned_bytes = _round_up(b_w1s + b_w2s, ALIGN_4K)
+        sfb_aligned_bytes = 0 if csf_resident else _round_up(b_w1s + b_w2s, ALIGN_4K)
         slab_bytes = C * atom_bytes + sfb_aligned_bytes
         n64_repack = bool(getattr(impl.representation.value, "n64_repack", False))
+        weight_pack = _normalize_w4a8_weight_pack(
+            getattr(impl.representation.value, "weight_pack", "standard")
+        )
         if n64_repack:
             _validate_n64_geometry(2 * I_local, I_local, H // 8, label="canonical N64 w13")
             _validate_n64_geometry(H, H, I_local // 8, label="canonical N64 w2")
 
+        if csf_resident:
+            # Canonical resident MXFP4 CSF keeps block scales in per-TP CSF buffers
+            # and never allocates offload staging scale buffers.
+            w1s_shape: tuple[int, ...] = ()
+            w2s_shape: tuple[int, ...] = ()
+            w1s_dtype = torch.uint8
+            w2s_dtype = torch.uint8
+        else:
+            assert w1s is not None and w2s is not None
+            w1s_shape = tuple(w1s.shape[1:])
+            w2s_shape = tuple(w2s.shape[1:])
+            w1s_dtype = w1s.dtype
+            w2s_dtype = w2s.dtype
         layout = ExpertSlabLayout(
             b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, slab_bytes=slab_bytes,
             w1_shape=tuple(w1.shape[1:]), w2_shape=tuple(w2.shape[1:]),
-            w1s_shape=tuple(w1s.shape[1:]), w2s_shape=tuple(w2s.shape[1:]),
-            w1_dtype=w1.dtype, w2_dtype=w2.dtype, w1s_dtype=w1s.dtype, w2s_dtype=w2s.dtype,
+            w1s_shape=w1s_shape, w2s_shape=w2s_shape,
+            w1_dtype=w1.dtype, w2_dtype=w2.dtype, w1s_dtype=w1s_dtype, w2s_dtype=w2s_dtype,
             template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
             template_rep_spec=rep_spec,
             template_a4_prefill_scales=template_a4_prefill_scales,
+            template_w13_normalized=template_w13_normalized,
             atoms_per_expert=C,
             atom_bytes=atom_bytes,
             sfb_aligned_bytes=sfb_aligned_bytes,
             n64_repack=n64_repack,
+            weight_pack=weight_pack,
             i_atom=i_atom,
             first_atom=first_atom,
             lcm_shards=M,
+            csf_resident_scales=csf_resident,
         )
         self._canonical_mode = True
         self._atom_recs_per_seg = max(1, self._canonical_segment_max_bytes // atom_bytes)
-        self._sfb_recs_per_seg = max(1, self._canonical_segment_max_bytes // sfb_aligned_bytes)
         my_atoms = range(first_atom, first_atom + C)
         self._atom_reuse = {
             c: self._check_existing_atom(c, layout, self._atom_recs_per_seg)
@@ -1809,16 +2009,28 @@ class TieredExpertExtentPacker:
         }
         for c in self._atom_writers:
             self._atom_layer_sha256[c] = []
-        self._sfb_reuse = self._check_existing_sfb(layout, self._sfb_recs_per_seg)
-        if not self._sfb_reuse:
-            self._sfb_writer = _SegmentWriterState(staging_dir=self.sfb_dir / f".staging_{self._gen_id}_sfb")
+        if csf_resident:
+            # Canonical resident MXFP4 CSF only reads/publishes canonical_mxfp4_atoms/
+            # and must never probe or touch offload's SFB segments or tp{W}_rank{r}/
+            # extents_manifest.json / directory.bin / layer_scales.pt.
+            self._sfb_recs_per_seg = None
+            self._sfb_reuse = True
+            self._sfb_generation = None
+            self._sfb_seg_sha256 = []
             self._sfb_layer_sha256 = []
-        dir_reuse = self._check_existing_canonical_dir(layout)
-        self._reuse_existing = (
-            all(self._atom_reuse.values())
-            and self._sfb_reuse
-            and dir_reuse
-        )
+            self._reuse_existing = all(self._atom_reuse.values())
+        else:
+            self._sfb_recs_per_seg = max(1, self._canonical_segment_max_bytes // sfb_aligned_bytes)
+            self._sfb_reuse = self._check_existing_sfb(layout, self._sfb_recs_per_seg)
+            if not self._sfb_reuse:
+                self._sfb_writer = _SegmentWriterState(staging_dir=self.sfb_dir / f".staging_{self._gen_id}_sfb")
+                self._sfb_layer_sha256 = []
+            dir_reuse = self._check_existing_canonical_dir(layout)
+            self._reuse_existing = (
+                all(self._atom_reuse.values())
+                and self._sfb_reuse
+                and dir_reuse
+            )
         return layout
 
     def _validate_logical_tensors(
@@ -1852,8 +2064,8 @@ class TieredExpertExtentPacker:
         layer_idx: int,
         w1: torch.Tensor,
         w2: torch.Tensor,
-        w1s: torch.Tensor,
-        w2s: torch.Tensor,
+        w1s: torch.Tensor | None,
+        w2s: torch.Tensor | None,
         *,
         logical_loader: Callable[[], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None,
         verify_existing: bool,
@@ -1885,11 +2097,41 @@ class TieredExpertExtentPacker:
                 del raw_logical
             else:
                 with temporary_expert_loading():
-                    w3_u8, w1_u8, w2_u8 = unrepack_w4a8_to_logical(
-                        w1, w2, hidden_size=H, intermediate_size=I_local, n64_repack=layout.n64_repack,
+                    # Unrepack in small chunks (8 experts on CUDA when >=512 MiB free VRAM is
+                    # available, ~100 MiB peak temp and ~100x faster than CPU bitshifts for
+                    # canonical_presplit; falls back to 32-expert CPU chunks when VRAM is tight).
+                    w3_out = torch.empty((E, I_local, H // 2), dtype=torch.uint8)
+                    w1_out = torch.empty((E, I_local, H // 2), dtype=torch.uint8)
+                    w2_out = torch.empty((E, H, I_local // 2), dtype=torch.uint8)
+                    use_gpu_chunk = (
+                        w1.is_cuda
+                        and w2.is_cuda
+                        and torch.cuda.mem_get_info(w1.device)[0] >= (512 << 20)
                     )
-                    cached_logical = (w3_u8.cpu(), w1_u8.cpu(), w2_u8.cpu())
-                    del w3_u8, w1_u8, w2_u8
+                    chunk_e = 8 if use_gpu_chunk else 32
+                    for e0 in range(0, E, chunk_e):
+                        e1 = min(E, e0 + chunk_e)
+                        if use_gpu_chunk:
+                            w1_slice = w1[e0:e1].detach()
+                            w2_slice = w2[e0:e1].detach()
+                        else:
+                            w1_slice = w1[e0:e1].detach().to(device="cpu")
+                            w2_slice = w2[e0:e1].detach().to(device="cpu")
+                        w3_c, w1_c, w2_c = unrepack_w4a8_to_logical(
+                            w1_slice,
+                            w2_slice,
+                            hidden_size=H,
+                            intermediate_size=I_local,
+                            n64_repack=layout.n64_repack,
+                            weight_pack=layout.weight_pack,
+                        )
+                        w3_out[e0:e1].copy_(w3_c.to(device="cpu") if w3_c.is_cuda else w3_c)
+                        w1_out[e0:e1].copy_(w1_c.to(device="cpu") if w1_c.is_cuda else w1_c)
+                        w2_out[e0:e1].copy_(w2_c.to(device="cpu") if w2_c.is_cuda else w2_c)
+                        del w1_slice, w2_slice, w3_c, w1_c, w2_c
+                    if use_gpu_chunk:
+                        torch.cuda.empty_cache()
+                    cached_logical = (w3_out, w1_out, w2_out)
 
         if cached_logical is not None:
             w3_cpu, w1_cpu, w2_cpu = cached_logical
@@ -1934,7 +2176,8 @@ class TieredExpertExtentPacker:
 
         b_w1s, b_w2s = layout.b_w1s, layout.b_w2s
         sfb_aligned = layout.sfb_aligned_bytes
-        if not self._sfb_reuse or verify_existing:
+        if not layout.csf_resident_scales and (not self._sfb_reuse or verify_existing):
+            assert w1s is not None and w2s is not None
             w1s_cpu = w1s.reshape(-1).view(torch.uint8).reshape(E, b_w1s).cpu()
             w2s_cpu = w2s.reshape(-1).view(torch.uint8).reshape(E, b_w2s).cpu()
             sfb_packed = torch.zeros((E, sfb_aligned), dtype=torch.uint8)
@@ -1942,6 +2185,7 @@ class TieredExpertExtentPacker:
             sfb_packed[:, b_w1s : b_w1s + b_w2s].copy_(w2s_cpu)
             layer_sfb_sha = hashlib.sha256(memoryview(sfb_packed.numpy())).hexdigest()
             if not self._sfb_reuse:
+                assert self._sfb_recs_per_seg is not None
                 self._sfb_layer_sha256.append(layer_sfb_sha)
                 self._sfb_writer.write_records(
                     sfb_packed,
@@ -1960,8 +2204,50 @@ class TieredExpertExtentPacker:
             layer_idx > 0
             and self._reuse_existing
             and self._cached_scales_cpu is not None
+            and layer_idx < len(self._cached_scales_cpu)
+            and self._cached_scales_cpu[layer_idx] is not None
             and self.layout is not None
         )
+
+    def _scale_layout_metadata(
+        self,
+        impl: Any,
+        w1s: torch.Tensor | None,
+        w2s: torch.Tensor | None,
+        *,
+        csf_resident: bool,
+        csf_destination: int = 0,
+    ) -> tuple[tuple[int, ...], tuple[int, ...], torch.dtype, torch.dtype]:
+        """Derive expanded block-scale shapes and dtypes for ExpertSlabLayout."""
+        if csf_resident:
+            src_w1s = getattr(impl, "w1_blockscale", None)
+            src_w2s = getattr(impl, "w2_blockscale", None)
+            if src_w1s is not None:
+                w1s_shape = tuple(src_w1s.shape[1:])
+            else:
+                activation = str(getattr(getattr(impl, "plan", None), "activation", "silu"))
+                w1_rows = require_nvfp4_w1_rows(activation, self.config.intermediate_size)
+                if csf_destination == 1:
+                    w1s_shape = (self.config.hidden_size // 16, w1_rows)
+                else:
+                    w1s_shape = (
+                        ((w1_rows + 127) // 128) * 128,
+                        ((self.config.hidden_size // 16 + 3) // 4) * 4,
+                    )
+            if src_w2s is not None:
+                w2s_shape = tuple(src_w2s.shape[1:])
+            elif csf_destination == 1:
+                w2s_shape = (self.config.intermediate_size // 16, self.config.hidden_size)
+            else:
+                w2s_shape = (
+                    ((self.config.hidden_size + 127) // 128) * 128,
+                    ((self.config.intermediate_size // 16 + 3) // 4) * 4,
+                )
+            w1s_dtype = src_w1s.dtype if src_w1s is not None else torch.float8_e4m3fn
+            w2s_dtype = src_w2s.dtype if src_w2s is not None else torch.float8_e4m3fn
+            return w1s_shape, w2s_shape, w1s_dtype, w2s_dtype
+        assert w1s is not None and w2s is not None
+        return tuple(w1s.shape[1:]), tuple(w2s.shape[1:]), w1s.dtype, w2s.dtype
 
     def load_cached_layer(self, layer_idx: int, *, device: torch.device) -> OffloadedLayerScales:
         """Fast-path layer ingest when verified external extents and layer scales already exist."""
@@ -1971,7 +2257,15 @@ class TieredExpertExtentPacker:
             raise ValueError(f"layers must be ingested in order: expected {len(self.layer_scales)}, got {layer_idx}")
         assert self._cached_scales_cpu is not None and self.layout is not None
         entry = self._cached_scales_cpu[layer_idx]
+        if entry is None:
+            raise RuntimeError(f"cached layer scales already released for layer {layer_idx}")
         num_experts = self.config.num_experts
+        w1_csf = w2_csf = None
+        if self.layout.csf_resident_scales:
+            if "w1_csf" not in entry or "w2_csf" not in entry:
+                raise RuntimeError(f"cached layer scales at layer {layer_idx} lack resident CSF planes")
+            w1_csf = persistent_copy(entry["w1_csf"].to(device=device, dtype=torch.uint8).contiguous())
+            w2_csf = persistent_copy(entry["w2_csf"].to(device=device, dtype=torch.uint8).contiguous())
         scales = OffloadedLayerScales(
             a1_gscale=_normalize_expert_scale(entry["a1_gscale"], num_experts=num_experts, device=device, name="a1_gscale"),
             w1_alphas=_normalize_expert_scale(entry["w1_alphas"], num_experts=num_experts, device=device, name="w1_alphas"),
@@ -1981,9 +2275,14 @@ class TieredExpertExtentPacker:
             hidden_size=self.config.hidden_size,
             intermediate_size=self.config.intermediate_size,
             layer=layer_idx,
+            w1_csf=w1_csf,
+            w2_csf=w2_csf,
         )
-        for t in (scales.a1_gscale, scales.w1_alphas, scales.a2_gscale, scales.w2_alphas):
-            record_numeric_tensor(t)
+        # Release this layer's CPU scale copy once persistent GPU tensors are materialized.
+        self._cached_scales_cpu[layer_idx] = None
+        for t in (scales.a1_gscale, scales.w1_alphas, scales.a2_gscale, scales.w2_alphas, scales.w1_csf, scales.w2_csf):
+            if t is not None:
+                record_numeric_tensor(t)
         self.layer_scales.append(scales)
         return scales
 
@@ -2038,12 +2337,12 @@ class TieredExpertExtentPacker:
         if layer_idx != len(self.layer_scales):
             raise ValueError(f"layers must be ingested in order: expected {len(self.layer_scales)}, got {layer_idx}")
         impl = prepared._impl
-        if (
-            impl.nvfp4_csf is not None
-            or getattr(impl, "mxfp4_csf", None) is not None
-            or getattr(impl, "mxfp4_csf_inline", None) is not None
-        ):
-            raise ValueError("tiered MoE packer requires unpacked 4-tensor b12x FP4 PreparedExperts (no CSF scales)")
+        csf_resident = getattr(impl, "nvfp4_csf", None) is not None
+        if csf_resident and _is_mxfp4_layer(impl):
+            raise ValueError("tiered MoE packer does not support MXFP4 CSF scales")
+        layer_csf_destination = 0
+        if csf_resident:
+            layer_csf_destination = _validated_nvfp4_csf_destination(impl, owner="tiered MoE")
 
         rep_spec: _RepresentationSpec | None = None
         if impl.representation is not None:
@@ -2060,7 +2359,9 @@ class TieredExpertExtentPacker:
                     "expected 4-tensor repacked weights aliasing w1_fp4/w2_fp4/w1_blockscale/w2_blockscale"
                 )
             if (
-                getattr(rep_val, field_names[0]).data_ptr() != impl.w1_fp4.data_ptr()
+                impl.w1_blockscale is None
+                or impl.w2_blockscale is None
+                or getattr(rep_val, field_names[0]).data_ptr() != impl.w1_fp4.data_ptr()
                 or getattr(rep_val, field_names[1]).data_ptr() != impl.w2_fp4.data_ptr()
                 or getattr(rep_val, field_names[2]).data_ptr() != impl.w1_blockscale.data_ptr()
                 or getattr(rep_val, field_names[3]).data_ptr() != impl.w2_blockscale.data_ptr()
@@ -2094,24 +2395,27 @@ class TieredExpertExtentPacker:
 
         w1 = impl.w1_fp4.contiguous()
         w2 = impl.w2_fp4.contiguous()
-        w1s = impl.w1_blockscale.contiguous()
-        w2s = impl.w2_blockscale.contiguous()
+        w1s = None if csf_resident else impl.w1_blockscale.contiguous()
+        w2s = None if csf_resident else impl.w2_blockscale.contiguous()
         E = int(w1.shape[0])
         if E != self.config.num_experts:
             raise ValueError(f"expert count mismatch at layer {layer_idx}: expected {self.config.num_experts}, got {E}")
 
         b_w1 = w1[0].numel() * w1.element_size()
         b_w2 = w2[0].numel() * w2.element_size()
-        b_w1s = w1s[0].numel() * w1s.element_size()
-        b_w2s = w2s[0].numel() * w2s.element_size()
+        b_w1s = 0 if csf_resident else w1s[0].numel() * w1s.element_size()
+        b_w2s = 0 if csf_resident else w2s[0].numel() * w2s.element_size()
         if any(b % 16 != 0 for b in (b_w1, b_w2, b_w1s, b_w2s)):
             raise ValueError(f"per-expert tensor sizes must be 16-byte aligned: {(b_w1, b_w2, b_w1s, b_w2s)}")
         raw_total = b_w1 + b_w2 + b_w1s + b_w2s
         slab_bytes = _round_up(raw_total, ALIGN_4K)
 
         layer_a4_prefill_scales = bool(getattr(impl, "a4_prefill_scales", False))
+        layer_w13_normalized = bool(getattr(impl, "w13_normalized", False))
+        layer_weight_pack = _layer_w4a8_weight_pack(impl)
         want_canonical = (
-            self.lcm_shards is not None
+            not csf_resident
+            and self.lcm_shards is not None
             and self.lcm_shards > 1
             and _is_w4a8_mxfp4_layer(impl)
         )
@@ -2121,20 +2425,37 @@ class TieredExpertExtentPacker:
                     prepared=prepared, impl=impl, w1=w1, w2=w2, w1s=w1s, w2s=w2s,
                     b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, rep_spec=rep_spec,
                     template_a4_prefill_scales=layer_a4_prefill_scales,
+                    template_w13_normalized=layer_w13_normalized,
                 )
             else:
+                w1s_shape, w2s_shape, w1s_dtype, w2s_dtype = self._scale_layout_metadata(
+                    impl, w1s, w2s, csf_resident=csf_resident, csf_destination=layer_csf_destination
+                )
                 self.layout = ExpertSlabLayout(
                     b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, slab_bytes=slab_bytes,
                     w1_shape=tuple(w1.shape[1:]), w2_shape=tuple(w2.shape[1:]),
-                    w1s_shape=tuple(w1s.shape[1:]), w2s_shape=tuple(w2s.shape[1:]),
-                    w1_dtype=w1.dtype, w2_dtype=w2.dtype, w1s_dtype=w1s.dtype, w2s_dtype=w2s.dtype,
+                    w1s_shape=w1s_shape, w2s_shape=w2s_shape,
+                    w1_dtype=w1.dtype, w2_dtype=w2.dtype,
+                    w1s_dtype=w1s_dtype, w2s_dtype=w2s_dtype,
                     template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
                     template_rep_spec=rep_spec,
                     template_a4_prefill_scales=layer_a4_prefill_scales,
+                    template_w13_normalized=layer_w13_normalized,
+                    weight_pack=layer_weight_pack,
+                    csf_resident_scales=csf_resident,
+                    csf_destination=layer_csf_destination,
                 )
                 self._reuse_existing = self._check_existing(self.layout)
         elif want_canonical != self._canonical_mode:
             raise ValueError(f"layer {layer_idx} canonical MXFP4 mode ({want_canonical}) differs from layer 0 ({self._canonical_mode})")
+        elif csf_resident != self.layout.csf_resident_scales:
+            raise ValueError(
+                f"layer {layer_idx} csf_resident_scales={csf_resident} differs from layer 0 ({self.layout.csf_resident_scales})"
+            )
+        elif layer_csf_destination != self.layout.csf_destination:
+            raise ValueError(
+                f"layer {layer_idx} csf_destination={layer_csf_destination} differs from layer 0 ({self.layout.csf_destination})"
+            )
         elif (b_w1, b_w2, b_w1s, b_w2s, slab_bytes) != (
             self.layout.b_w1, self.layout.b_w2, self.layout.b_w1s, self.layout.b_w2s, self.layout.slab_bytes,
         ):
@@ -2147,9 +2468,29 @@ class TieredExpertExtentPacker:
                 f"tiered MoE layer {layer_idx} a4_prefill_scales={layer_a4_prefill_scales} "
                 f"differs from layer 0 ({self.layout.template_a4_prefill_scales})"
             )
+        elif layer_w13_normalized != self.layout.template_w13_normalized:
+            raise ValueError(
+                f"tiered MoE layer {layer_idx} w13_normalized={layer_w13_normalized} "
+                f"differs from layer 0 ({self.layout.template_w13_normalized})"
+            )
+        elif layer_weight_pack != self.layout.weight_pack:
+            raise ValueError(
+                f"tiered MoE layer {layer_idx} weight_pack={layer_weight_pack!r} "
+                f"differs from layer 0 ({self.layout.weight_pack!r})"
+            )
 
-        # Persist tiny FP32 per-expert scales in VRAM (~8 KiB/layer), broadcasting shared
-        # 1-element calibration scales to (num_experts,) so staged gathers index safely by expert ID.
+        # Persist tiny FP32 per-expert scales (and optional resident NVFP4 CSF planes) in VRAM,
+        # broadcasting shared 1-element calibration scales to (num_experts,).
+        w1_csf = (
+            persistent_copy(impl.nvfp4_csf.first.scales.storage.detach().to(device=device, dtype=torch.uint8).contiguous())
+            if csf_resident
+            else None
+        )
+        w2_csf = (
+            persistent_copy(impl.nvfp4_csf.second.scales.storage.detach().to(device=device, dtype=torch.uint8).contiguous())
+            if csf_resident
+            else None
+        )
         scales = OffloadedLayerScales(
             a1_gscale=_normalize_expert_scale(impl.a1_gscale, num_experts=E, device=device, name="a1_gscale"),
             w1_alphas=_normalize_expert_scale(impl.w1_alphas, num_experts=E, device=device, name="w1_alphas"),
@@ -2159,9 +2500,12 @@ class TieredExpertExtentPacker:
             hidden_size=prepared.hidden_size,
             intermediate_size=prepared.intermediate_size,
             layer=layer_idx,
+            w1_csf=w1_csf,
+            w2_csf=w2_csf,
         )
-        for t in (scales.a1_gscale, scales.w1_alphas, scales.a2_gscale, scales.w2_alphas):
-            record_numeric_tensor(t)
+        for t in (scales.a1_gscale, scales.w1_alphas, scales.a2_gscale, scales.w2_alphas, scales.w1_csf, scales.w2_csf):
+            if t is not None:
+                record_numeric_tensor(t)
         self.layer_scales.append(scales)
         live_scales_cpu = {
             "a1_gscale": scales.a1_gscale.detach().cpu(),
@@ -2169,9 +2513,13 @@ class TieredExpertExtentPacker:
             "a2_gscale": scales.a2_gscale.detach().cpu(),
             "w2_alphas": scales.w2_alphas.detach().cpu(),
         }
+        if csf_resident:
+            assert scales.w1_csf is not None and scales.w2_csf is not None
+            live_scales_cpu["w1_csf"] = scales.w1_csf.detach().cpu()
+            live_scales_cpu["w2_csf"] = scales.w2_csf.detach().cpu()
         if self._canonical_mode and layer_idx == 0 and self._cached_scales_cpu is not None:
             cached0 = self._cached_scales_cpu[0]
-            if any(
+            if cached0 is None or any(
                 not torch.equal(
                     live_scales_cpu[key],
                     _normalize_expert_scale_cpu(cached0[key], num_experts=E, name=key),
@@ -2198,13 +2546,15 @@ class TieredExpertExtentPacker:
 
             w1_cpu = w1.reshape(-1).view(torch.uint8).reshape(E, b_w1).cpu()
             w2_cpu = w2.reshape(-1).view(torch.uint8).reshape(E, b_w2).cpu()
-            w1s_cpu = w1s.reshape(-1).view(torch.uint8).reshape(E, b_w1s).cpu()
-            w2s_cpu = w2s.reshape(-1).view(torch.uint8).reshape(E, b_w2s).cpu()
             packed = torch.zeros((E, slab_bytes), dtype=torch.uint8)
             packed[:, 0:b_w1].copy_(w1_cpu)
             packed[:, b_w1 : b_w1 + b_w2].copy_(w2_cpu)
-            packed[:, b_w1 + b_w2 : b_w1 + b_w2 + b_w1s].copy_(w1s_cpu)
-            packed[:, b_w1 + b_w2 + b_w1s : raw_total].copy_(w2s_cpu)
+            if not csf_resident:
+                assert w1s is not None and w2s is not None
+                w1s_cpu = w1s.reshape(-1).view(torch.uint8).reshape(E, b_w1s).cpu()
+                w2s_cpu = w2s.reshape(-1).view(torch.uint8).reshape(E, b_w2s).cpu()
+                packed[:, b_w1 + b_w2 : b_w1 + b_w2 + b_w1s].copy_(w1s_cpu)
+                packed[:, b_w1 + b_w2 + b_w1s : raw_total].copy_(w2s_cpu)
 
             self._cur_seg_file.write(memoryview(packed.numpy()))
             for e in range(E):
@@ -2625,7 +2975,7 @@ class TieredExpertExtentPacker:
         # Share one temporary placeholder external pool across all layers until TieredMoeRuntime binds device_pool.
         if self._trellis_dummy_pool is None:
             dummy_min_bytes = trellis_min_dummy_pool_bytes(E, H, inter)
-            with temporary_expert_loading():
+            with retained_storage_context(), temporary_expert_loading():
                 self._trellis_dummy_pool = torch.empty((dummy_min_bytes,), dtype=torch.uint8, device=device)
         with layer_transient_scope():
             p8_rt = P8NativeTPMoE(
@@ -2904,18 +3254,34 @@ class TieredExpertExtentPacker:
                 f"resident layers must be attached in order: expected {len(self._resident_layers)}, got {layer_idx}"
             )
         impl = prepared._impl
-        if (
-            impl.nvfp4_csf is not None
-            or getattr(impl, "mxfp4_csf", None) is not None
-            or getattr(impl, "mxfp4_csf_inline", None) is not None
-        ):
-            raise ValueError("shared slab extents require unpacked 4-tensor b12x FP4 PreparedExperts (no CSF scales)")
+        csf_resident = getattr(impl, "nvfp4_csf", None) is not None
+        is_mxfp4 = _is_mxfp4_layer(impl)
+        is_w4a8_mxfp4 = _is_w4a8_mxfp4_layer(impl, allow_missing_sfb=csf_resident)
+        want_canonical = (
+            self.lcm_shards is not None
+            and self.lcm_shards > 1
+            and is_w4a8_mxfp4
+        )
+        layer_csf_destination = 0
+        if csf_resident:
+            if want_canonical:
+                if bool(getattr(impl, "a4_prefill_scales", False)):
+                    raise ValueError(
+                        "canonical shared slab extents with resident MXFP4 CSF scales "
+                        "do not support a4_prefill_scales"
+                    )
+            elif is_mxfp4:
+                raise ValueError("shared slab extents do not support MXFP4 CSF scales")
+            else:
+                layer_csf_destination = _validated_nvfp4_csf_destination(impl, owner="shared slab extents")
 
         w1 = impl.w1_fp4
         w2 = impl.w2_fp4
-        w1s = impl.w1_blockscale
-        w2s = impl.w2_blockscale
-        if not (w1.is_contiguous() and w2.is_contiguous() and w1s.is_contiguous() and w2s.is_contiguous()):
+        w1s = None if csf_resident else impl.w1_blockscale
+        w2s = None if csf_resident else impl.w2_blockscale
+        if not (w1.is_contiguous() and w2.is_contiguous()) or (
+            not csf_resident and not (w1s.is_contiguous() and w2s.is_contiguous())
+        ):
             raise ValueError(f"resident routed expert tensors at layer {layer_idx} must be contiguous for strided init")
         E = int(w1.shape[0])
         if E != self.config.num_experts:
@@ -2923,38 +3289,53 @@ class TieredExpertExtentPacker:
 
         b_w1 = w1[0].numel() * w1.element_size()
         b_w2 = w2[0].numel() * w2.element_size()
-        b_w1s = w1s[0].numel() * w1s.element_size()
-        b_w2s = w2s[0].numel() * w2s.element_size()
+        b_w1s = 0 if csf_resident else w1s[0].numel() * w1s.element_size()
+        b_w2s = 0 if csf_resident else w2s[0].numel() * w2s.element_size()
         if any(b % 16 != 0 for b in (b_w1, b_w2, b_w1s, b_w2s)):
             raise ValueError(f"per-expert tensor sizes must be 16-byte aligned: {(b_w1, b_w2, b_w1s, b_w2s)}")
         raw_total = b_w1 + b_w2 + b_w1s + b_w2s
         slab_bytes = _round_up(raw_total, ALIGN_4K)
 
         layer_a4_prefill_scales = bool(getattr(impl, "a4_prefill_scales", False))
-        want_canonical = (
-            self.lcm_shards is not None
-            and self.lcm_shards > 1
-            and _is_w4a8_mxfp4_layer(impl)
-        )
+        layer_w13_normalized = bool(getattr(impl, "w13_normalized", False))
+        layer_weight_pack = _layer_w4a8_weight_pack(impl)
         if self.layout is None:
             if want_canonical:
                 self.layout = self._init_canonical_layout(
                     prepared=prepared, impl=impl, w1=w1, w2=w2, w1s=w1s, w2s=w2s,
                     b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, rep_spec=None,
                     template_a4_prefill_scales=layer_a4_prefill_scales,
+                    template_w13_normalized=layer_w13_normalized,
+                    csf_resident=csf_resident,
                 )
             else:
+                w1s_shape, w2s_shape, w1s_dtype, w2s_dtype = self._scale_layout_metadata(
+                    impl, w1s, w2s, csf_resident=csf_resident, csf_destination=layer_csf_destination
+                )
                 self.layout = ExpertSlabLayout(
                     b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, slab_bytes=slab_bytes,
                     w1_shape=tuple(w1.shape[1:]), w2_shape=tuple(w2.shape[1:]),
-                    w1s_shape=tuple(w1s.shape[1:]), w2s_shape=tuple(w2s.shape[1:]),
-                    w1_dtype=w1.dtype, w2_dtype=w2.dtype, w1s_dtype=w1s.dtype, w2s_dtype=w2s.dtype,
+                    w1s_shape=w1s_shape, w2s_shape=w2s_shape,
+                    w1_dtype=w1.dtype, w2_dtype=w2.dtype,
+                    w1s_dtype=w1s_dtype, w2s_dtype=w2s_dtype,
                     template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
                     template_a4_prefill_scales=layer_a4_prefill_scales,
+                    template_w13_normalized=layer_w13_normalized,
+                    weight_pack=layer_weight_pack,
+                    csf_resident_scales=csf_resident,
+                    csf_destination=layer_csf_destination,
                 )
                 self._reuse_existing = self._check_existing(self.layout)
         elif want_canonical != self._canonical_mode:
             raise ValueError(f"layer {layer_idx} canonical MXFP4 mode ({want_canonical}) differs from layer 0 ({self._canonical_mode})")
+        elif csf_resident != self.layout.csf_resident_scales:
+            raise ValueError(
+                f"layer {layer_idx} csf_resident_scales={csf_resident} differs from layer 0 ({self.layout.csf_resident_scales})"
+            )
+        elif layer_csf_destination != self.layout.csf_destination:
+            raise ValueError(
+                f"layer {layer_idx} csf_destination={layer_csf_destination} differs from layer 0 ({self.layout.csf_destination})"
+            )
         elif (b_w1, b_w2, b_w1s, b_w2s, slab_bytes) != (
             self.layout.b_w1, self.layout.b_w2, self.layout.b_w1s, self.layout.b_w2s, self.layout.slab_bytes,
         ):
@@ -2967,26 +3348,40 @@ class TieredExpertExtentPacker:
                 f"tiered MoE layer {layer_idx} a4_prefill_scales={layer_a4_prefill_scales} "
                 f"differs from layer 0 ({self.layout.template_a4_prefill_scales})"
             )
+        elif layer_w13_normalized != self.layout.template_w13_normalized:
+            raise ValueError(
+                f"tiered MoE layer {layer_idx} w13_normalized={layer_w13_normalized} "
+                f"differs from layer 0 ({self.layout.template_w13_normalized})"
+            )
+        elif layer_weight_pack != self.layout.weight_pack:
+            raise ValueError(
+                f"tiered MoE layer {layer_idx} weight_pack={layer_weight_pack!r} "
+                f"differs from layer 0 ({self.layout.weight_pack!r})"
+            )
 
-        live_scales_cpu = {
-            "a1_gscale": _normalize_expert_scale_cpu(impl.a1_gscale, num_experts=E, name="a1_gscale"),
-            "w1_alphas": _normalize_expert_scale_cpu(impl.w1_alphas, num_experts=E, name="w1_alphas"),
-            "a2_gscale": _normalize_expert_scale_cpu(impl.a2_gscale, num_experts=E, name="a2_gscale"),
-            "w2_alphas": _normalize_expert_scale_cpu(impl.w2_alphas, num_experts=E, name="w2_alphas"),
-        }
-        if self._canonical_mode and self._cached_scales_cpu is not None:
-            cached_l = self._cached_scales_cpu[layer_idx]
-            if any(
-                not torch.equal(
-                    live_scales_cpu[key],
-                    _normalize_expert_scale_cpu(cached_l[key], num_experts=E, name=key),
-                )
-                for key in ("a1_gscale", "w1_alphas", "a2_gscale", "w2_alphas")
-            ):
-                self._cached_scales_cpu = None
-                self._reuse_existing = False
-        if self._canonical_mode or not self._reuse_existing or self._cached_scales_cpu is None:
-            self._scales_to_save.append(live_scales_cpu)
+        if not (self._canonical_mode and csf_resident):
+            live_scales_cpu = {
+                "a1_gscale": _normalize_expert_scale_cpu(impl.a1_gscale, num_experts=E, name="a1_gscale"),
+                "w1_alphas": _normalize_expert_scale_cpu(impl.w1_alphas, num_experts=E, name="w1_alphas"),
+                "a2_gscale": _normalize_expert_scale_cpu(impl.a2_gscale, num_experts=E, name="a2_gscale"),
+                "w2_alphas": _normalize_expert_scale_cpu(impl.w2_alphas, num_experts=E, name="w2_alphas"),
+            }
+            if csf_resident:
+                live_scales_cpu["w1_csf"] = impl.nvfp4_csf.first.scales.storage.detach().to(device="cpu", dtype=torch.uint8).contiguous()
+                live_scales_cpu["w2_csf"] = impl.nvfp4_csf.second.scales.storage.detach().to(device="cpu", dtype=torch.uint8).contiguous()
+            if self._canonical_mode and self._cached_scales_cpu is not None:
+                cached_l = self._cached_scales_cpu[layer_idx]
+                if cached_l is None or any(
+                    not torch.equal(
+                        live_scales_cpu[key],
+                        _normalize_expert_scale_cpu(cached_l[key], num_experts=E, name=key),
+                    )
+                    for key in ("a1_gscale", "w1_alphas", "a2_gscale", "w2_alphas")
+                ):
+                    self._cached_scales_cpu = None
+                    self._reuse_existing = False
+            if self._canonical_mode or not self._reuse_existing or self._cached_scales_cpu is None:
+                self._scales_to_save.append(live_scales_cpu)
 
         if self._canonical_mode:
             self._pack_canonical_layer(
@@ -3020,13 +3415,15 @@ class TieredExpertExtentPacker:
                 )
             w1_cpu = w1.reshape(-1).view(torch.uint8).reshape(E, b_w1).cpu()
             w2_cpu = w2.reshape(-1).view(torch.uint8).reshape(E, b_w2).cpu()
-            w1s_cpu = w1s.reshape(-1).view(torch.uint8).reshape(E, b_w1s).cpu()
-            w2s_cpu = w2s.reshape(-1).view(torch.uint8).reshape(E, b_w2s).cpu()
             expected_layer = torch.zeros((E, slab_bytes), dtype=torch.uint8)
             expected_layer[:, 0:b_w1].copy_(w1_cpu)
             expected_layer[:, b_w1 : b_w1 + b_w2].copy_(w2_cpu)
-            expected_layer[:, b_w1 + b_w2 : b_w1 + b_w2 + b_w1s].copy_(w1s_cpu)
-            expected_layer[:, b_w1 + b_w2 + b_w1s : raw_total].copy_(w2s_cpu)
+            if not csf_resident:
+                assert w1s is not None and w2s is not None
+                w1s_cpu = w1s.reshape(-1).view(torch.uint8).reshape(E, b_w1s).cpu()
+                w2s_cpu = w2s.reshape(-1).view(torch.uint8).reshape(E, b_w2s).cpu()
+                expected_layer[:, b_w1 + b_w2 : b_w1 + b_w2 + b_w1s].copy_(w1s_cpu)
+                expected_layer[:, b_w1 + b_w2 + b_w1s : raw_total].copy_(w2s_cpu)
             if bytes(expected_layer.numpy()) != disk_layer:
                 raise ValueError(
                     f"existing slab segment {seg_path} does not match resident weights at "
@@ -3042,13 +3439,15 @@ class TieredExpertExtentPacker:
             base_offset = self._cur_seg_offset
             w1_cpu = w1.reshape(-1).view(torch.uint8).reshape(E, b_w1).cpu()
             w2_cpu = w2.reshape(-1).view(torch.uint8).reshape(E, b_w2).cpu()
-            w1s_cpu = w1s.reshape(-1).view(torch.uint8).reshape(E, b_w1s).cpu()
-            w2s_cpu = w2s.reshape(-1).view(torch.uint8).reshape(E, b_w2s).cpu()
             packed = torch.zeros((E, slab_bytes), dtype=torch.uint8)
             packed[:, 0:b_w1].copy_(w1_cpu)
             packed[:, b_w1 : b_w1 + b_w2].copy_(w2_cpu)
-            packed[:, b_w1 + b_w2 : b_w1 + b_w2 + b_w1s].copy_(w1s_cpu)
-            packed[:, b_w1 + b_w2 + b_w1s : raw_total].copy_(w2s_cpu)
+            if not csf_resident:
+                assert w1s is not None and w2s is not None
+                w1s_cpu = w1s.reshape(-1).view(torch.uint8).reshape(E, b_w1s).cpu()
+                w2s_cpu = w2s.reshape(-1).view(torch.uint8).reshape(E, b_w2s).cpu()
+                packed[:, b_w1 + b_w2 : b_w1 + b_w2 + b_w1s].copy_(w1s_cpu)
+                packed[:, b_w1 + b_w2 + b_w1s : raw_total].copy_(w2s_cpu)
             self._cur_seg_file.write(memoryview(packed.numpy()))
             for e in range(E):
                 self._dir_entries.append((seg_idx, base_offset + e * slab_bytes, slab_bytes))
@@ -3201,6 +3600,7 @@ class TieredExpertExtentPacker:
         specs = []
 
         if self._canonical_mode:
+            csf_resident = bool(layout.csf_resident_scales)
             C = layout.atoms_per_expert
             first_atom = layout.first_atom
             H = self.config.hidden_size
@@ -3214,15 +3614,24 @@ class TieredExpertExtentPacker:
 
             for layer_idx, (prepared, _, _) in enumerate(self._resident_layers):
                 impl = prepared._impl
-                w1, w2, w1s, w2s = impl.w1_fp4, impl.w2_fp4, impl.w1_blockscale, impl.w2_blockscale
-                if not (w1.is_contiguous() and w2.is_contiguous() and w1s.is_contiguous() and w2s.is_contiguous()):
+                w1, w2 = impl.w1_fp4, impl.w2_fp4
+                w1s = None if csf_resident else impl.w1_blockscale
+                w2s = None if csf_resident else impl.w2_blockscale
+                if not (w1.is_contiguous() and w2.is_contiguous()) or (
+                    not csf_resident and not (w1s.is_contiguous() and w2s.is_contiguous())
+                ):
                     raise ValueError(f"resident layer {layer_idx} expert tensors became non-contiguous before export")
                 if (
                     int(w1.shape[0]) != E
                     or w1[0].numel() * w1.element_size() != b_w1
                     or w2[0].numel() * w2.element_size() != b_w2
-                    or w1s[0].numel() * w1s.element_size() != b_w1s
-                    or w2s[0].numel() * w2s.element_size() != b_w2s
+                    or (
+                        not csf_resident
+                        and (
+                            w1s[0].numel() * w1s.element_size() != b_w1s
+                            or w2s[0].numel() * w2s.element_size() != b_w2s
+                        )
+                    )
                 ):
                     raise ValueError(f"resident layer {layer_idx} expert tensor geometry changed before export")
 
@@ -3296,33 +3705,35 @@ class TieredExpertExtentPacker:
                                 )
                             )
 
-                sfb_slices = _segment_slices_for_layer(layer_idx, E, self._sfb_recs_per_seg)
-                for seg_k, rec_in_seg, e_start, count in sfb_slices:
-                    seg_path = self._sfb_seg_path(seg_k)
-                    fields = (
-                        StridedFieldSpec(
-                            address=int(w1s.data_ptr()) + e_start * b_w1s,
-                            destination_stride=b_w1s,
-                            source_offset=0,
-                            nbytes=b_w1s,
-                        ),
-                        StridedFieldSpec(
-                            address=int(w2s.data_ptr()) + e_start * b_w2s,
-                            destination_stride=b_w2s,
-                            source_offset=b_w1s,
-                            nbytes=b_w2s,
-                        ),
-                    )
-                    specs.append(
-                        StridedInitializerSpec(
-                            source_path=str(seg_path.resolve()),
-                            source_offset=rec_in_seg * sfb_aligned,
-                            record_stride=sfb_aligned,
-                            record_count=count,
-                            fields=fields,
-                            payload_name=f"tp{W}/rank-{rank}/extents-experts-sfb-{seg_k:03d}",
+                if not csf_resident:
+                    assert w1s is not None and w2s is not None and self._sfb_recs_per_seg is not None
+                    sfb_slices = _segment_slices_for_layer(layer_idx, E, self._sfb_recs_per_seg)
+                    for seg_k, rec_in_seg, e_start, count in sfb_slices:
+                        seg_path = self._sfb_seg_path(seg_k)
+                        fields = (
+                            StridedFieldSpec(
+                                address=int(w1s.data_ptr()) + e_start * b_w1s,
+                                destination_stride=b_w1s,
+                                source_offset=0,
+                                nbytes=b_w1s,
+                            ),
+                            StridedFieldSpec(
+                                address=int(w2s.data_ptr()) + e_start * b_w2s,
+                                destination_stride=b_w2s,
+                                source_offset=b_w1s,
+                                nbytes=b_w2s,
+                            ),
                         )
-                    )
+                        specs.append(
+                            StridedInitializerSpec(
+                                source_path=str(seg_path.resolve()),
+                                source_offset=rec_in_seg * sfb_aligned,
+                                record_stride=sfb_aligned,
+                                record_count=count,
+                                fields=fields,
+                                payload_name=f"tp{W}/rank-{rank}/extents-experts-sfb-{seg_k:03d}",
+                            )
+                        )
             if repack_flag is not None:
                 if (
                     repack_flag.dtype != torch.int32
@@ -3355,35 +3766,47 @@ class TieredExpertExtentPacker:
                 )
             return tuple(specs)
 
+        csf_resident = bool(layout.csf_resident_scales)
         for layer_idx, (prepared, seg_idx, base_offset) in enumerate(self._resident_layers):
             impl = prepared._impl
             w1, w2, w1s, w2s = impl.w1_fp4, impl.w2_fp4, impl.w1_blockscale, impl.w2_blockscale
-            if not (w1.is_contiguous() and w2.is_contiguous() and w1s.is_contiguous() and w2s.is_contiguous()):
+            if not (w1.is_contiguous() and w2.is_contiguous()) or (
+                not csf_resident and not (w1s.is_contiguous() and w2s.is_contiguous())
+            ):
                 raise ValueError(f"resident layer {layer_idx} expert tensors became non-contiguous before export")
             if (
                 int(w1.shape[0]) != E
                 or w1[0].numel() * w1.element_size() != b_w1
                 or w2[0].numel() * w2.element_size() != b_w2
-                or w1s[0].numel() * w1s.element_size() != b_w1s
-                or w2s[0].numel() * w2s.element_size() != b_w2s
+                or (
+                    not csf_resident
+                    and (
+                        w1s[0].numel() * w1s.element_size() != b_w1s
+                        or w2s[0].numel() * w2s.element_size() != b_w2s
+                    )
+                )
             ):
                 raise ValueError(f"resident layer {layer_idx} expert tensor geometry changed before export")
-            fields = (
+            fields: tuple[Any, ...] = (
                 StridedFieldSpec(address=int(w1.data_ptr()), destination_stride=b_w1, source_offset=0, nbytes=b_w1),
                 StridedFieldSpec(address=int(w2.data_ptr()), destination_stride=b_w2, source_offset=b_w1, nbytes=b_w2),
-                StridedFieldSpec(
-                    address=int(w1s.data_ptr()),
-                    destination_stride=b_w1s,
-                    source_offset=b_w1 + b_w2,
-                    nbytes=b_w1s,
-                ),
-                StridedFieldSpec(
-                    address=int(w2s.data_ptr()),
-                    destination_stride=b_w2s,
-                    source_offset=b_w1 + b_w2 + b_w1s,
-                    nbytes=b_w2s,
-                ),
             )
+            if not csf_resident:
+                fields = (
+                    *fields,
+                    StridedFieldSpec(
+                        address=int(w1s.data_ptr()),
+                        destination_stride=b_w1s,
+                        source_offset=b_w1 + b_w2,
+                        nbytes=b_w1s,
+                    ),
+                    StridedFieldSpec(
+                        address=int(w2s.data_ptr()),
+                        destination_stride=b_w2s,
+                        source_offset=b_w1 + b_w2 + b_w1s,
+                        nbytes=b_w2s,
+                    ),
+                )
             specs.append(
                 StridedInitializerSpec(
                     source_path=str(seg_paths[seg_idx].resolve()),
@@ -3396,7 +3819,8 @@ class TieredExpertExtentPacker:
             )
         return tuple(specs)
 
-    def _finalize_canonical(self) -> tuple[Path, tuple[Path, ...], ExpertSlabLayout]:
+    def _finalize_canonical(self) -> tuple[Path | None, tuple[Path, ...], ExpertSlabLayout]:
+        """Publish canonical atom/SFB segments and rank directory (returning ``None`` dir when CSF-resident)."""
         assert self.layout is not None
         layout = self.layout
         L, E = self.config.num_layers, self.config.num_experts
@@ -3404,8 +3828,13 @@ class TieredExpertExtentPacker:
         C = layout.atoms_per_expert
         first_atom = layout.first_atom
         my_atoms = tuple(range(first_atom, first_atom + C))
+        has_sfb = not layout.csf_resident_scales
         atom_counts = self._expected_segment_record_counts(self._atom_recs_per_seg)
-        sfb_counts = self._expected_segment_record_counts(self._sfb_recs_per_seg)
+        if has_sfb:
+            assert self._sfb_recs_per_seg is not None
+            sfb_counts = self._expected_segment_record_counts(self._sfb_recs_per_seg)
+        else:
+            sfb_counts = []
         num_atom_segs = len(atom_counts)
         num_sfb_segs = len(sfb_counts)
 
@@ -3433,7 +3862,7 @@ class TieredExpertExtentPacker:
                 pending_atom_pubs.append((c, writer.staging_dir, pub_dir_name, self.canonical_dir / pub_dir_name))
 
         pending_sfb_pub: tuple[Path, str, Path] | None = None
-        if not self._sfb_reuse:
+        if has_sfb and not self._sfb_reuse:
             self._sfb_writer.close()
             if self._sfb_writer.total_recs != total_recs or len(self._sfb_writer.segment_digests) != num_sfb_segs:
                 raise RuntimeError(
@@ -3454,13 +3883,17 @@ class TieredExpertExtentPacker:
 
         # 2. Build and stage directory.bin + layer_scales.pt into an isolated rank staging directory
         #    before replacing any live manifest so an error leaves every previous generation untouched.
-        need_rank_publish = (not self._reuse_existing) or (
-            len(self._scales_to_save) == L and self._cached_scales_cpu is None
+        #    Canonical resident MXFP4 CSF (has_sfb=False) never uses offload rank artifacts and must
+        #    not touch tp{W}_rank{r}/extents_manifest.json, directory.bin, or layer_scales.pt.
+        need_rank_publish = has_sfb and (
+            (not self._reuse_existing)
+            or (len(self._scales_to_save) == L and self._cached_scales_cpu is None)
         )
         rank_staging_dir: Path | None = None
         dir_sha: str | None = None
         scales_sha: str | None = None
         if need_rank_publish:
+            assert self._sfb_recs_per_seg is not None
             dir_buf = bytearray(total_recs * (C + 1) * 24)
             pos = 0
             atom_bytes = layout.atom_bytes
@@ -3497,6 +3930,8 @@ class TieredExpertExtentPacker:
                         "generation": self._gen_id,
                         "checkpoint_key": self.config.checkpoint_key,
                         "a4_prefill_scales": layout.template_a4_prefill_scales,
+                        "w13_normalized": bool(layout.template_w13_normalized),
+                        "csf_resident_scales": bool(layout.csf_resident_scales),
                         "num_experts": self.config.num_experts,
                         "layers": scales_layers,
                     },
@@ -3613,6 +4048,8 @@ class TieredExpertExtentPacker:
                     "b_w2s": layout.b_w2s,
                     "scales_version": SCALES_CACHE_VERSION,
                     "a4_prefill_scales": layout.template_a4_prefill_scales,
+                    "w13_normalized": bool(layout.template_w13_normalized),
+                    "csf_resident_scales": bool(layout.csf_resident_scales),
                     "dir_sha256": dir_sha,
                     "scales_sha256": scales_sha,
                     "atom_generations": {str(c): self._atom_generations[c] for c in my_atoms},
@@ -3630,8 +4067,10 @@ class TieredExpertExtentPacker:
             if old_dir != pub_dir and old_dir.exists():
                 shutil.rmtree(old_dir, ignore_errors=True)
 
+        self._scales_to_save.clear()
+        self._cached_scales_cpu = None
         self._finalized = True
-        return self._dir_path, tuple(self._seg_paths), layout
+        return (self._dir_path if has_sfb else None), tuple(self._seg_paths), layout
 
     def _finalize_canonical_trellis(self) -> tuple[Path, tuple[Path, ...], TrellisSlabLayout]:
         assert (
@@ -3765,12 +4204,23 @@ class TieredExpertExtentPacker:
         self._finalized = True
         return self._dir_path, tuple(self._seg_paths), self.trellis_layout
 
-    def finalize(self) -> tuple[Path, tuple[Path, ...], ExpertSlabLayout | TrellisSlabLayout]:
-        """Flush segment files and write the packed 24-byte little-endian directory."""
+    def finalize(self) -> tuple[Path | None, tuple[Path, ...], ExpertSlabLayout | TrellisSlabLayout]:
+        """Flush segment files and write the packed 24-byte little-endian directory.
+
+        Returns ``(dir_path, seg_paths, layout)``. For canonical resident MXFP4 CSF
+        (``_canonical_mode`` with ``layout.csf_resident_scales=True``), only
+        ``canonical_mxfp4_atoms/`` is published and ``directory.bin`` is intentionally
+        omitted, so ``dir_path`` is ``None``.
+        """
         if self._finalized:
             layout = self.trellis_layout if self.trellis_layout is not None else self.layout
             assert layout is not None
-            return self._dir_path, tuple(self._seg_paths), layout
+            dir_path = (
+                None
+                if (self._canonical_mode and self.layout is not None and self.layout.csf_resident_scales)
+                else self._dir_path
+            )
+            return dir_path, tuple(self._seg_paths), layout
         trellis_attached = max(len(self.trellis_layers), len(self._resident_trellis_layers))
         if trellis_attached > 0:
             if trellis_attached != self.config.num_layers:
@@ -3835,8 +4285,13 @@ class TieredExpertExtentPacker:
             "b_w2s": self.layout.b_w2s,
             "scales_version": SCALES_CACHE_VERSION,
             "a4_prefill_scales": self.layout.template_a4_prefill_scales,
+            "csf_resident_scales": bool(self.layout.csf_resident_scales),
+            "csf_destination": int(self.layout.csf_destination),
+            "w13_normalized": bool(self.layout.template_w13_normalized),
             "segments": [p.name for p in self._seg_paths],
         }
+        if self.layout.weight_pack != "standard":
+            manifest_data["weight_pack"] = self.layout.weight_pack
         if not self._reuse_existing:
             if self._cur_seg_file is not None:
                 self._cur_seg_file.flush()
@@ -3851,6 +4306,9 @@ class TieredExpertExtentPacker:
                 {
                     "version": SCALES_CACHE_VERSION,
                     "a4_prefill_scales": self.layout.template_a4_prefill_scales,
+                    "csf_resident_scales": bool(self.layout.csf_resident_scales),
+                    "csf_destination": int(self.layout.csf_destination),
+                    "w13_normalized": bool(self.layout.template_w13_normalized),
                     "num_experts": self.config.num_experts,
                     "layers": self._scales_to_save,
                 },
@@ -3858,6 +4316,8 @@ class TieredExpertExtentPacker:
             )
             if self._reuse_existing:
                 self._manifest_path.write_text(json.dumps(manifest_data, indent=2))
+        self._scales_to_save.clear()
+        self._cached_scales_cpu = None
         self._finalized = True
         return self._dir_path, tuple(self._seg_paths), self.layout
 
@@ -3876,4 +4336,6 @@ class TieredExpertExtentPacker:
         if self._rank_staging_dir is not None and self._rank_staging_dir.exists():
             shutil.rmtree(self._rank_staging_dir, ignore_errors=True)
             self._rank_staging_dir = None
+        self._scales_to_save.clear()
+        self._cached_scales_cpu = None
         self._trellis_dummy_pool = None

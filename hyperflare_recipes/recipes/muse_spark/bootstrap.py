@@ -3,7 +3,6 @@
 
 """Prepare tensor-parallel text and speculative graphs with complete cache continuations."""
 
-import contextlib
 import hashlib
 import json
 from dataclasses import dataclass, field, replace
@@ -14,6 +13,7 @@ import torch
 from ignition.components.capacity import batch_capacities, prefill_capacities, request_capacity, serving_modes
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -116,19 +116,18 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     shard = TensorParallelShard(rank, len(config.devices))
     device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
+    draft_snapshot = Path(config.draft_snapshot).resolve() if config.dflash else None
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
         from hyperflare_recipes.components.model import validate_max_position_embeddings
         validate_max_position_embeddings(manifest.metadata_path, config.context, recipe="Muse Spark")
         headers = [s.header_sha256 for s in manifest.shards]
-        draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(config.draft_snapshot).shards]
+        draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(draft_snapshot).shards]
                          if config.dflash else [])
     weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,
-        core_storage=core_storage, draft_snapshot=config.draft_snapshot if config.dflash else None)
+        core_storage=core_storage, draft_snapshot=draft_snapshot)
     del manifest
     release_unused()
-    transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
     layout = continuation_layout(weights.config, shard, dflash=config.dflash)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if snapshots < 1:
@@ -151,6 +150,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         frame = torch.zeros(1, dtype=torch.int32, device=device)
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
+        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame, shard=shard)
         coordinator = CollectivePreparation(group)
         # Reduce each routed expert output before the replicated mixture finalizer.
         expert_width = weights.config.text["moe_hidden_size"]
@@ -271,7 +271,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         admission_buffers=admission, draft_state=enabled, buffers=private_buffers.cursor())
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     if config.compile_decoder:
@@ -338,7 +338,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             disposable.append(forward.decoder.scratch_tensors())
     return PreparedModel(rebuild_weights=declare_weights(weights, components=('embedding', 'norm', 'head', 'draft')),
         device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures, max_active=config.max_active,
-        session=session, server_config=server_config, memory_report=memory,
+        grammar_delivery=grammar_delivery, session=session, server_config=server_config, memory_report=memory,
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()), *storage_ranges(disposable), *completion.zero_ranges()),
         resources=(scoring, weights, pool, requests, inputs, admission, commands, arena, forwards, prefill_storage,
             decode_storage, metadata, compiled, stream, graph_pool, session, coordinator, *channels,

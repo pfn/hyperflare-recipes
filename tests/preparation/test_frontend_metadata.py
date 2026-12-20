@@ -32,15 +32,29 @@ from ignition.declaration import SamplingDefaults, SamplingRange
 @pytest.mark.parametrize("recipe", recipes(), ids=lambda recipe: recipe.name)
 def test_default_mode_uses_manually_declared_model_card_sampling(recipe):
     qwen = recipe.name in ("qwen38", "qwen38_dense", "qwen4_35b")
-    # Muse Glimmer publishes no sampling parameters on its model cards; the recipe sets top-p to 1.
+    qwen35 = recipe.name == "qwen35_dense"
+    qwen35_08b = recipe.name == "qwen35_08b"
     top_p = (
-        1. if recipe.name in ("deepseek41", "kimi3", "muse_spark", "inkling2", "inkling2_mini", "inkling2_parallax", "muse_glimmer_nvfp4") else
-        .99 if recipe.name == "ergo" else .95
+        1. if recipe.name in ("deepseek41", "kimi3", "muse_spark", "inkling2", "inkling2_mini", "inkling2_parallax", "mistral5", "qwen35_08b", "muse_glimmer_nvfp4") else
+        .99 if recipe.name in ("ergo", "ergo_parallax") else .95
     )
-    expected = dict(seed=0, temperature=1., top_p=top_p,
-        top_k=20 if qwen else 64 if recipe.name == "gemma4" else -1, min_p=0., repetition_penalty=1., presence_penalty=0., frequency_penalty=0.)
+    expected = dict(
+        seed=0, temperature=1., top_p=top_p,
+        top_k=20 if (qwen or qwen35 or qwen35_08b) else 64 if recipe.name == "gemma4" else -1,
+        min_p=.005 if recipe.name == "mistral5" else 0.,
+        repetition_penalty=1.,
+        presence_penalty=1.5 if qwen35 else 0., frequency_penalty=0.,
+    )
     if qwen:
         expected["ranges"] = {"temperature": {"min": .7, "max": 1.}, "top_p": {"min": .8, "max": .95},
+                              "presence_penalty": {"min": 0., "max": 2.}}
+    elif qwen35:
+        expected["ranges"] = {
+            "temperature": {"min": .6, "max": 1.}, "top_p": {"min": .8, "max": 1.},
+            "top_k": {"min": 20, "max": 40}, "presence_penalty": {"min": 0., "max": 2.},
+        }
+    elif qwen35_08b:
+        expected["ranges"] = {"temperature": {"min": .6, "max": 1.}, "top_p": {"min": .8, "max": 1.},
                               "presence_penalty": {"min": 0., "max": 2.}}
     elif recipe.name == "deepseek41":
         expected["ranges"] = {"repetition_penalty": {"min": 1., "max": 1.1}}
@@ -48,6 +62,9 @@ def test_default_mode_uses_manually_declared_model_card_sampling(recipe):
         expected["ranges"] = {"temperature": {"min": .95, "max": 1.}, "top_p": {"min": .95, "max": 1.}}
     elif recipe.name == "kimi3":
         expected["ranges"] = {"top_p": {"min": .95, "max": 1.}}
+    elif recipe.name in ("inkling2", "inkling2_mini", "inkling2_parallax"):
+        expected["ranges"] = {"top_p": {"min": 1., "max": 1.}, "top_k": {"min": -1, "max": -1},
+                              "min_p": {"min": 0., "max": 0.}}
     assert recipe.sampling_defaults.as_dict() == expected
 
 
@@ -418,7 +435,7 @@ def test_absent_prompt_encoder_preserves_jinja_assets():
         serving(ModelIndex(), source)
 
 
-@pytest.mark.parametrize("encoder", ["DEEPSEEK_V4", 1, True, None])
+@pytest.mark.parametrize("encoder", ["UNKNOWN_ENCODER", 1, True, None])
 def test_preparation_requires_typed_prompt_encoder(tmp_path, encoder):
     with pytest.raises(ValueError, match="PromptEncoder"):
         prepare_frontend(tmp_path, eos_token_ids=1, prompt_encoder=encoder)

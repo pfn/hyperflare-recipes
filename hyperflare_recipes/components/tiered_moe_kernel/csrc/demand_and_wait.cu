@@ -113,6 +113,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
         : T_cap;
 
     const bool live = (dir_meta[0] > 0);
+    const int s_cap = min(S_active, MAX_STAGING_SLOTS);
     if (!live) {
         const int total_rk = T_cap * top_k;
         for (int i = tid; i < total_rk; i += 256) {
@@ -127,12 +128,14 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                 out_weights[i] = 0.0f;
             }
         }
+        for (int u = tid; u < s_cap; u += 256) {
+            active_expert_ids[u] = -1;
+        }
         if (tid == 0) *active_count_out = 0;
         return;
     }
 
     const bool full_res = (dir_meta[12] != 0);
-    const int s_cap = min(S_active, MAX_STAGING_SLOTS);
 
     // Zero-SMEM, single-warp fast path for 100%-resident single-token decode:
     // avoids SMEM clearing, block barriers, step_clock global writes, and PCIe reads.
@@ -160,8 +163,12 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             out_local_ids[tid] = direct_p8_mode ? -1 : 0;
             out_weights[tid] = 0.0f;
         }
+        const int U_fast = __popc(uniq_mask);
+        for (int pos = U_fast + tid; pos < s_cap; pos += 32) {
+            active_expert_ids[pos] = -1;
+        }
         if (tid == 0) {
-            *active_count_out = __popc(uniq_mask);
+            *active_count_out = U_fast;
         }
         return;
     }
@@ -282,6 +289,9 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     }
 
     const int U = s_U;
+    for (int u = U + tid; u < s_cap; u += 256) {
+        active_expert_ids[u] = -1;
+    }
     if (U == 0) return;
 
     // Fast path for 100%-resident VRAM: avoid PCIe ControlHeader reads completely.
@@ -402,7 +412,11 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     const int64_t vbase = s_vbase;
     const int64_t rbase = s_rbase;
     const bool is_varrate_pool = (vram_slot_byte_off != nullptr);
-    const bool exclusive_ram = (!is_varrate_pool) && is_exclusive_ram_layer(vcap, rcap, E);
+    const VarrateDisjointFlags vr_flags = query_varrate_disjoint_flags(
+        hdr, dir_meta, vram_slot_byte_off, vcap, rcap, E);
+    const bool varrate_disjoint = vr_flags.varrate_disjoint;
+    const bool varrate_full_fit = vr_flags.varrate_full_fit;
+    const bool exclusive_ram = vr_flags.exclusive_ram;
 
     for (int i = tid; i < vcap; i += 256) {
         int32_t s = static_cast<int32_t>(vbase + i);
@@ -482,14 +496,18 @@ __global__ void tiered_moe_demand_and_remap_kernel(
         const int u = s_miss_u[m];
         const int e = s_active_e[u];
         const int idx = layer * E + e;
-        const bool use_excl_d2h = (exclusive_ram && vcap >= 8 && tile_start < 0);
-        const int erate = var_rate ? expert_rate_all[idx] : 0;
-        const int64_t vr_base = var_rate ? m_r_vram_base(dir_meta, L_meta, num_rates, layer, erate) : vbase;
-        const int vr_cap = var_rate ? static_cast<int>(min(m_r_vram_cap(dir_meta, L_meta, num_rates, layer, erate), static_cast<int64_t>(SMEM_CAP))) : vcap;
-        const int vr_off = static_cast<int>(vr_base - vbase);
-        const int64_t rr_base = var_rate ? m_r_ram_base(dir_meta, L_meta, num_rates, layer, erate) : rbase;
-        const int rr_cap = var_rate ? static_cast<int>(min(m_r_ram_cap(dir_meta, L_meta, num_rates, layer, erate), static_cast<int64_t>(SMEM_CAP))) : rcap;
-        const int rr_off = static_cast<int>(rr_base - rbase);
+        const RateBucketSlice rbs = load_rate_bucket_slice(
+            dir_meta, L_meta, num_rates, layer, idx, var_rate, expert_rate_all,
+            vbase, vcap, rbase, rcap, SMEM_CAP);
+        const int64_t vr_base = rbs.vr_base;
+        const int vr_cap = rbs.vr_cap;
+        const int vr_off = rbs.vr_off;
+        const int64_t rr_base = rbs.rr_base;
+        const int rr_cap = rbs.rr_cap;
+        const int rr_off = rbs.rr_off;
+        const bool use_excl_d2h = (!is_varrate_pool)
+            ? (exclusive_ram && vcap >= 8 && tile_start < 0)
+            : (varrate_disjoint && vr_cap >= 4 && rr_cap >= 2 && tile_start < 0);
 
         if (tid == 0) {
             if (ram_slot[idx] < 0 && ram_inflight_slot[idx] >= 0) {
@@ -508,6 +526,14 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                     if (r_inf >= rbase && r_inf < rbase + rcap) {
                         s_rscore[r_inf - rbase] = UINT64_MAX;
                     }
+                } else {
+                    if (ram_owner[r_inf] == e) ram_owner[r_inf] = -1;
+                    if (ram_slot_comp[r_inf] == ram_inflight_comp[idx]) {
+                        ram_slot_comp[r_inf] = -1;
+                        if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[r_inf] = 0;
+                    }
+                    ram_inflight_slot[idx] = -1;
+                    if (ram_inflight_n_cmds != nullptr) ram_inflight_n_cmds[idx] = 0;
                 }
             }
             s_need_ram = (tile_start < 0 && rr_cap > 0 && (use_excl_d2h || (ram_slot[idx] < 0 && ram_inflight_slot[idx] < 0))) ? 1 : 0;
@@ -539,14 +565,24 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             bool do_excl_d2h_demote = false;
 
             if (use_excl_d2h) {
-                if (rslot_cur >= 0 && best_vi >= 0 && best_vv == 0ULL && vic_vi >= 0 && best_ri >= 0
-                    && vram_owner[vr_base + vic_vi] >= 0) {
+                const bool admit_ok = (!is_varrate_pool) || (admit_score[idx] >= ADMIT_THRESHOLD);
+                const bool ram_slot_ok = (best_ri >= 0) && (!varrate_full_fit || best_rv == 0ULL);
+                if (rslot_cur >= 0 && admit_ok && best_vi >= 0 && best_vv == 0ULL
+                    && vic_vi >= 0 && ram_slot_ok && vram_owner[vr_base + vic_vi] >= 0) {
                     dst_vram = static_cast<int32_t>(vr_base + best_vi);
                     dst_vi = vr_off + best_vi;
                     do_excl_d2h_demote = true;
                 }
             } else {
-                const bool want_promote = (vr_cap > 0) && (tile_start < 0) && (
+                const int32_t vic_e = (best_vi >= 0) ? vram_owner[vr_base + best_vi] : -1;
+                const bool vic_has_ram = (vic_e < 0) || (ram_slot[layer * E + vic_e] >= 0);
+                // Cache-preservation invariant (disjoint variable-rate pools): when a disjoint
+                // non-exclusive RAM tier for this rate bucket and a bypass ring are present, never
+                // promote a miss by evicting a VRAM-only expert to NVMe; stream through bypass
+                // instead so VRAM + RAM remain 100% NVMe-free when they fit. Inclusive and
+                // fixed-rate pools retain their own exclusive/LRU paths.
+                const bool can_evict_vram = (!varrate_disjoint) || (rr_cap == 0) || (bypass_cap == 0) || vic_has_ram;
+                const bool want_promote = (vr_cap > 0) && (tile_start < 0) && can_evict_vram && (
                     (bypass_cap == 0) || (admit_score[idx] >= ADMIT_THRESHOLD)
                 );
                 if (best_vi >= 0 && tile_start < 0 && (want_promote || best_vv == 0ULL)) {
@@ -571,11 +607,13 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                     is_bypass = true;
                     break;
                 }
-                // Pass B: reclaim a completed future-pinned slot.
+                // Pass B: reclaim a completed future-pinned slot or unconsumed predictor bypass slot
+                // (`vram_pin_step == step_clock && vram_last_use != step_clock`), while strictly
+                // protecting bypass slots actively bound or demanded in this step (`vram_last_use == step_clock`).
                 if (dst_vram < 0) {
                     for (int64_t try_i = 0; try_i < bypass_cap; ++try_i) {
                         int32_t cand = static_cast<int32_t>(bypass_base + (dir_meta[8]++ % bypass_cap));
-                        if (vram_pin_step[cand] == step_clock) continue;
+                        if (vram_pin_step[cand] == step_clock && vram_last_use[cand] == step_clock) continue;
                         int32_t cs = vram_slot_comp[cand];
                         if (cs >= 0) {
                             if (!slot_group_done(comp, comp_slots, cs, read_n_cmds(vram_slot_n_cmds, cand), vram_slot_cookie[cand], is_dev)) {
@@ -589,7 +627,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                         break;
                     }
                 }
-                // Pass C: rare fallback if every unpinned bypass slot is simultaneously in-flight.
+                // Pass C: rare fallback if every reclaimable bypass slot is simultaneously in-flight.
                 if (dst_vram < 0) {
                     if (s_tail > s_start_tail) {
                         commit_ring_tail(hdr, ring_cap, s_tail);
@@ -597,7 +635,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                     }
                     for (int64_t try_i = 0; try_i < bypass_cap; ++try_i) {
                         int32_t cand = static_cast<int32_t>(bypass_base + (dir_meta[8]++ % bypass_cap));
-                        if (vram_pin_step[cand] == step_clock) continue;
+                        if (vram_pin_step[cand] == step_clock && vram_last_use[cand] == step_clock) continue;
                         int32_t cs = vram_slot_comp[cand];
                         if (cs >= 0) {
                             if (!wait_cookie_group(
@@ -1119,7 +1157,8 @@ __global__ void tiered_moe_gather_or_unpack_w4a8_kernel(
     CanonicalAtomConfig atom_cfg,
     int32_t hidden_size,
     int32_t i_atom,
-    int32_t n64_repack
+    int32_t n64_repack,
+    int32_t canonical_presplit
 ) {
     const int U = *active_count_ptr;
     if (U <= 0) return;
@@ -1204,7 +1243,7 @@ __global__ void tiered_moe_gather_or_unpack_w4a8_kernel(
                 stg_w2 + static_cast<int64_t>(u) * b_w2,
                 start, stride,
                 atom_cfg.atoms_per_expert, atom_cfg.atom_bytes,
-                hidden_size, i_atom, n64_repack, b_w1, b_w2);
+                hidden_size, i_atom, n64_repack, b_w1, b_w2, canonical_presplit);
 
             const uint4* s1s = src + raw_sfb_off_u4;
             uint4* d1s = dst_w1s + static_cast<int64_t>(u) * v_w1s;
@@ -1473,7 +1512,7 @@ void tiered_moe_wait_and_gather(
     c10::optional<torch::Tensor> vram_slot_needs_unpack,
     c10::optional<torch::Tensor> wait_n_cmds,
     int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes,
-    int hidden_size, int i_atom, int n64_repack
+    int hidden_size, int i_atom, int n64_repack, int canonical_presplit
 ) {
     // Materialize post-wait kernels before tiered_moe_wait_kernel launches so
     // CUDA lazy module loading cannot serialize against the concurrent host DMA stream.
@@ -1560,7 +1599,7 @@ void tiered_moe_wait_and_gather(
             layer_a1g.data_ptr<float>(), layer_w1a.data_ptr<float>(),
             layer_a2g.data_ptr<float>(), layer_w2a.data_ptr<float>(),
             slab_bytes, b_w1, b_w2, b_w1s, b_w2s,
-            atom_cfg, hidden_size, i_atom, n64_repack);
+            atom_cfg, hidden_size, i_atom, n64_repack, canonical_presplit);
 
         tiered_moe_writeback_unpacked_kernel<<<752, 256, 0, stream>>>(
             dir_meta.data_ptr<int64_t>(),
@@ -1752,14 +1791,55 @@ __global__ void tiered_moe_wait_and_bind_p8_kernel(
     }
 }
 
+// Helper: collect active indices `u` whose VRAM slot has `vram_slot_needs_unpack != 0` into
+// `s_u_list[0..max_items-1]`. Active experts are deduplicated upstream and VRAM slots are
+// exclusively pinned per expert, so distinct `u` map to distinct slots. Returns 0 immediately in
+// one parallel `__syncthreads_or` pass when `K == 0` (100% canonical steady state).
+__device__ __forceinline__ int collect_trellismx_unpack_slots(
+    const uint8_t* __restrict__ vram_slot_needs_unpack,
+    const int32_t* __restrict__ gather_src_slots,
+    int u_lim,
+    int max_items,
+    int32_t* s_u_list,
+    int32_t* s_count
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    bool my_need = false;
+    for (int u = tid; u < u_lim; u += static_cast<int>(blockDim.x)) {
+        const int32_t s = gather_src_slots[u];
+        if (s >= 0 && vram_slot_needs_unpack[s] != 0) {
+            my_need = true;
+            break;
+        }
+    }
+    if (!__syncthreads_or(my_need)) return 0;
+
+    if (tid == 0) {
+        int k = 0;
+        for (int u = 0; u < u_lim; ++u) {
+            const int32_t s = gather_src_slots[u];
+            if (s >= 0 && vram_slot_needs_unpack[s] != 0) {
+                s_u_list[k++] = u;
+                if (k >= max_items) break;
+            }
+        }
+        *s_count = k;
+    }
+    __syncthreads();
+    return *s_count;
+}
+
 // Multi-CTA (192-block) GDDR7 de-interleaver for active canonical multi-atom TrellisMX VRAM slots
 // whose `vram_slot_needs_unpack[src_slot] != 0`.
-// Phase 1 distributes all `gridDim.x` blocks across the `chunk_k = min(K, scratch_slots)` active
-// slots needing unpack, writing canonical bytes into `unpack_scratch[0..chunk_k-1]`.
-// Phase 2 copies `unpack_scratch[0..chunk_k-1]` back into `device_pool` across all `gridDim.x`
-// blocks. Any overflow `k >= scratch_slots` (only possible when `scratch_slots < K`) is handled
-// by `tiered_moe_unpack_trellismx_overflow_kernel`.
-// When `K == 0` (100% canonical steady state), every block exits immediately (~0.4 us).
+// All threads exit in a single parallel `__syncthreads_or` check when `K == 0` (100% canonical
+// steady state). When `K > 0`, Phase 1 distributes all `gridDim.x` blocks across the first
+// `chunk_k = min(K, scratch_slots)` active slots (full GDDR7 bandwidth even for `K == 1`),
+// writing canonical bytes into `unpack_scratch[0..chunk_k-1]`. Phase 2 copies them back into
+// `device_pool` across all `gridDim.x` blocks. Any overflow `k >= scratch_slots` (e.g. cold NVMe
+// prefill waves with `K > 16`) is handled by `tiered_moe_unpack_trellismx_overflow_kernel`.
+// `vram_slot_needs_unpack` is strictly read-only across all unpack kernels; only the grid-barriered
+// epilogue `tiered_moe_finish_trellismx_unpack_kernel` clears flags (and optionally submits RAM
+// writeback), preventing any inter-CTA race on prologue flag reads.
 __global__ void tiered_moe_unpack_trellismx_phase1_kernel(
     const uint8_t* __restrict__ control_raw,
     const int64_t* __restrict__ dir_meta,
@@ -1786,20 +1866,9 @@ __global__ void tiered_moe_unpack_trellismx_phase1_kernel(
 
     __shared__ int32_t s_u_list[MAX_STAGING_SLOTS];
     __shared__ int32_t s_count;
-    if (threadIdx.x == 0) {
-        int k = 0;
-        const int u_lim = (U < MAX_STAGING_SLOTS) ? U : MAX_STAGING_SLOTS;
-        for (int u = 0; u < u_lim; ++u) {
-            const int32_t s = gather_src_slots[u];
-            if (s >= 0 && vram_slot_needs_unpack[s] != 0) {
-                s_u_list[k++] = u;
-                if (k >= scratch_slots) break;
-            }
-        }
-        s_count = k;
-    }
-    __syncthreads();
-    const int chunk_k = s_count;
+    const int u_lim = (U < MAX_STAGING_SLOTS) ? U : MAX_STAGING_SLOTS;
+    const int chunk_k = collect_trellismx_unpack_slots(
+        vram_slot_needs_unpack, gather_src_slots, u_lim, scratch_slots, s_u_list, &s_count);
     if (chunk_k <= 0) return;
 
     const int b = static_cast<int>(blockIdx.x);
@@ -1847,20 +1916,9 @@ __global__ void tiered_moe_unpack_trellismx_phase2_kernel(
 
     __shared__ int32_t s_u_list[MAX_STAGING_SLOTS];
     __shared__ int32_t s_count;
-    if (threadIdx.x == 0) {
-        int k = 0;
-        const int u_lim = (U < MAX_STAGING_SLOTS) ? U : MAX_STAGING_SLOTS;
-        for (int u = 0; u < u_lim; ++u) {
-            const int32_t s = gather_src_slots[u];
-            if (s >= 0 && vram_slot_needs_unpack[s] != 0) {
-                s_u_list[k++] = u;
-                if (k >= scratch_slots) break;
-            }
-        }
-        s_count = k;
-    }
-    __syncthreads();
-    const int chunk_k = s_count;
+    const int u_lim = (U < MAX_STAGING_SLOTS) ? U : MAX_STAGING_SLOTS;
+    const int chunk_k = collect_trellismx_unpack_slots(
+        vram_slot_needs_unpack, gather_src_slots, u_lim, scratch_slots, s_u_list, &s_count);
     if (chunk_k <= 0) return;
 
     const int b = static_cast<int>(blockIdx.x);
@@ -1905,34 +1963,21 @@ __global__ void tiered_moe_unpack_trellismx_overflow_kernel(
     (void)control_raw;
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
     const int U = *active_count_ptr;
-    if (U <= scratch_slots) return;
+    if (U <= 0) return;
 
-    __shared__ int32_t s_overflow_u[MAX_STAGING_SLOTS];
-    __shared__ int32_t s_overflow_k;
-    if (threadIdx.x == 0) {
-        int seen = 0;
-        int ov = 0;
-        const int u_lim = (U < MAX_STAGING_SLOTS) ? U : MAX_STAGING_SLOTS;
-        for (int u = 0; u < u_lim; ++u) {
-            const int32_t s = gather_src_slots[u];
-            if (s >= 0 && vram_slot_needs_unpack[s] != 0) {
-                if (seen >= scratch_slots) {
-                    s_overflow_u[ov++] = u;
-                }
-                ++seen;
-            }
-        }
-        s_overflow_k = ov;
-    }
-    __syncthreads();
-    const int ov_k = s_overflow_k;
-    if (ov_k <= 0) return;
+    __shared__ int32_t s_u_list[MAX_STAGING_SLOTS];
+    __shared__ int32_t s_count;
+    const int u_lim = (U < MAX_STAGING_SLOTS) ? U : MAX_STAGING_SLOTS;
+    const int K = collect_trellismx_unpack_slots(
+        vram_slot_needs_unpack, gather_src_slots, u_lim, MAX_STAGING_SLOTS, s_u_list, &s_count);
+    if (K <= scratch_slots) return;
 
     const int b = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
     uint8_t* scratch_b = unpack_scratch + static_cast<int64_t>(b) * scratch_stride_bytes;
     const int64_t slab_bytes = dir_meta[2];
-    for (int i = b; i < ov_k; i += gridDim.x) {
-        const int u = s_overflow_u[i];
+    for (int i = scratch_slots + b; i < K; i += static_cast<int>(gridDim.x)) {
+        const int u = s_u_list[i];
         const int32_t src_slot = gather_src_slots[u];
         const int e = active_expert_ids[u];
         const int idx = layer * E + e;
@@ -1941,12 +1986,12 @@ __global__ void tiered_moe_unpack_trellismx_overflow_kernel(
         uint8_t* slot_ptr = device_pool + slot_byte_off(src_slot, slab_bytes, vram_slot_byte_off);
         unpack_canonical_trellismx_slot_range(
             slot_ptr, scratch_b,
-            static_cast<int64_t>(threadIdx.x), static_cast<int64_t>(blockDim.x),
+            static_cast<int64_t>(tid), static_cast<int64_t>(blockDim.x),
             atoms_per_expert, hidden_size, nbytes);
         __syncthreads();
         copy_trellismx_slot_range(
             slot_ptr, scratch_b, nbytes,
-            static_cast<int64_t>(threadIdx.x), static_cast<int64_t>(blockDim.x));
+            static_cast<int64_t>(tid), static_cast<int64_t>(blockDim.x));
         __syncthreads();
     }
 }
@@ -1982,21 +2027,23 @@ __global__ void tiered_moe_finish_trellismx_unpack_kernel(
     CanonicalAtomConfig atom_cfg,
     int enable_ram_writeback
 ) {
-    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    if (blockIdx.x != 0) return;
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
     const int U = *active_count_ptr;
     if (U <= 0) return;
 
     const int u_lim = (U < MAX_STAGING_SLOTS) ? U : MAX_STAGING_SLOTS;
-    bool any_unpacked = false;
-    for (int u = 0; u < u_lim; ++u) {
+    const int tid = static_cast<int>(threadIdx.x);
+    bool my_need = false;
+    for (int u = tid; u < u_lim; u += static_cast<int>(blockDim.x)) {
         const int32_t s = gather_src_slots[u];
         if (s >= 0 && vram_slot_needs_unpack[s] != 0) {
-            any_unpacked = true;
+            my_need = true;
             break;
         }
     }
-    if (!any_unpacked) return;
+    if (!__syncthreads_or(my_need)) return;
+    if (tid != 0) return;
 
     auto* hdr = reinterpret_cast<ControlHeader*>(control_raw);
     const int64_t rcap_l = m_ram_cap(dir_meta, layer);
@@ -2133,6 +2180,7 @@ void launch_trellis_unpack_active(
     const int grid_blocks = (scratch_slots > 192) ? scratch_slots : 192;
     auto stream = c10::cuda::getCurrentCUDAStream();
     CanonicalAtomConfig atom_cfg{atoms_per_expert, 0u, 0u};
+
     tiered_moe_unpack_trellismx_phase1_kernel<<<grid_blocks, 256, 0, stream>>>(
         control.data_ptr<uint8_t>(),
         dir_meta.data_ptr<int64_t>(),
@@ -2161,7 +2209,7 @@ void launch_trellis_unpack_active(
         rate_bytes.data_ptr<int64_t>(),
         layer, E, scratch_slots, scratch_stride);
 
-    tiered_moe_unpack_trellismx_overflow_kernel<<<scratch_slots, 256, 0, stream>>>(
+    tiered_moe_unpack_trellismx_overflow_kernel<<<scratch_slots, 1024, 0, stream>>>(
         control.data_ptr<uint8_t>(),
         dir_meta.data_ptr<int64_t>(),
         device_pool->data_ptr<uint8_t>(),
@@ -2175,7 +2223,7 @@ void launch_trellis_unpack_active(
         rate_bytes.data_ptr<int64_t>(),
         layer, E, scratch_slots, scratch_stride, atoms_per_expert, hidden_size);
 
-    tiered_moe_finish_trellismx_unpack_kernel<<<1, 1, 0, stream>>>(
+    tiered_moe_finish_trellismx_unpack_kernel<<<1, 256, 0, stream>>>(
         control.data_ptr<uint8_t>(),
         reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
         dir_meta.data_ptr<int64_t>(),
@@ -2285,6 +2333,149 @@ void tiered_moe_wait_and_bind_p8(
             layer, E, atoms_per_expert, hidden_size, enable_ram_writeback,
             comp_slot_expected);
     }
+}
+
+// Mask active_expert_ids to [0 .. U-1] with valid transfers (gather_src_slots[u] >= 0),
+// writing -1 for inactive or failed slots so CSF expansion skips them.
+__global__ void tiered_moe_mask_csf_active_ids_kernel(
+    const int32_t* __restrict__ active_count_ptr,
+    const int32_t* __restrict__ active_expert_ids,
+    const int32_t* __restrict__ gather_src_slots,
+    int32_t* __restrict__ out_ids,
+    int32_t s_active
+) {
+    const int U = max(0, min(*active_count_ptr, s_active));
+    for (int u = threadIdx.x; u < s_active; u += blockDim.x) {
+        out_ids[u] = (u < U && gather_src_slots[u] >= 0) ? active_expert_ids[u] : -1;
+    }
+}
+
+// Coalesced uint4 gather of expanded CSF block scales for only the U active slots.
+// Failed transfer slots (gather_src_slots[u] < 0) are zeroed to match tiered_moe_gather_kernel.
+__global__ void tiered_moe_gather_csf_scales_kernel(
+    const int32_t* __restrict__ active_count_ptr,
+    const int32_t* __restrict__ active_expert_ids,
+    const int32_t* __restrict__ gather_src_slots,
+    const uint8_t* __restrict__ exp_w1s,
+    const uint8_t* __restrict__ exp_w2s,
+    uint8_t* __restrict__ stg_w1s,
+    uint8_t* __restrict__ stg_w2s,
+    int64_t b_w1s,
+    int64_t b_w2s,
+    int32_t num_experts,
+    int32_t s_active
+) {
+    const int U = max(0, min(*active_count_ptr, s_active));
+    if (U <= 0) return;
+
+    const int64_t v_w1s = b_w1s >> 4;
+    const int64_t v_w2s = b_w2s >> 4;
+    const uint4* src_w1s = reinterpret_cast<const uint4*>(exp_w1s);
+    const uint4* src_w2s = reinterpret_cast<const uint4*>(exp_w2s);
+    uint4* dst_w1s = reinterpret_cast<uint4*>(stg_w1s);
+    uint4* dst_w2s = reinterpret_cast<uint4*>(stg_w2s);
+
+    const int tiles_per_exp = max(1, (static_cast<int>(gridDim.x) + U - 1) / U);
+    const int total_tiles = U * tiles_per_exp;
+    const int64_t stride = static_cast<int64_t>(tiles_per_exp) * blockDim.x;
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+
+    for (int tile_id = blockIdx.x; tile_id < total_tiles; tile_id += gridDim.x) {
+        const int u = tile_id / tiles_per_exp;
+        const int sub = tile_id - u * tiles_per_exp;
+        const int64_t start = static_cast<int64_t>(sub) * blockDim.x + threadIdx.x;
+        const int32_t src_slot = gather_src_slots[u];
+        const int32_t e = (src_slot >= 0) ? active_expert_ids[u] : -1;
+        uint4* d1s = dst_w1s + static_cast<int64_t>(u) * v_w1s;
+        uint4* d2s = dst_w2s + static_cast<int64_t>(u) * v_w2s;
+        if (src_slot < 0 || e < 0 || e >= num_experts) {
+            for (int64_t i = start; i < v_w1s; i += stride) d1s[i] = zero4;
+            for (int64_t i = start; i < v_w2s; i += stride) d2s[i] = zero4;
+            continue;
+        }
+        const uint4* s1s = src_w1s + static_cast<int64_t>(e) * v_w1s;
+        for (int64_t i = start; i < v_w1s; i += stride) d1s[i] = __ldg(s1s + i);
+        const uint4* s2s = src_w2s + static_cast<int64_t>(e) * v_w2s;
+        for (int64_t i = start; i < v_w2s; i += stride) d2s[i] = __ldg(s2s + i);
+    }
+}
+
+void tiered_moe_mask_csf_active_ids(
+    torch::Tensor active_count,
+    torch::Tensor active_expert_ids,
+    torch::Tensor gather_src_slots,
+    torch::Tensor out_ids,
+    int s_active
+) {
+    TORCH_CHECK(s_active > 0, "tiered_moe_mask_csf_active_ids: s_active must be positive");
+    TORCH_CHECK(
+        active_count.is_cuda() && active_expert_ids.is_cuda() && gather_src_slots.is_cuda() && out_ids.is_cuda(),
+        "tiered_moe_mask_csf_active_ids: all tensors must be CUDA");
+    TORCH_CHECK(
+        active_count.is_contiguous() && active_expert_ids.is_contiguous()
+            && gather_src_slots.is_contiguous() && out_ids.is_contiguous(),
+        "tiered_moe_mask_csf_active_ids: all tensors must be contiguous");
+    TORCH_CHECK(
+        active_expert_ids.numel() >= s_active && gather_src_slots.numel() >= s_active && out_ids.numel() >= s_active,
+        "tiered_moe_mask_csf_active_ids: active buffers must cover s_active slots");
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    tiered_moe_mask_csf_active_ids_kernel<<<1, 256, 0, stream>>>(
+        active_count.data_ptr<int32_t>(),
+        active_expert_ids.data_ptr<int32_t>(),
+        gather_src_slots.data_ptr<int32_t>(),
+        out_ids.data_ptr<int32_t>(),
+        s_active);
+}
+
+void tiered_moe_gather_csf_scales(
+    torch::Tensor active_count,
+    torch::Tensor active_expert_ids,
+    torch::Tensor gather_src_slots,
+    torch::Tensor exp_w1s,
+    torch::Tensor exp_w2s,
+    torch::Tensor stg_w1s,
+    torch::Tensor stg_w2s,
+    int num_experts,
+    int s_active
+) {
+    TORCH_CHECK(s_active > 0 && num_experts > 0, "tiered_moe_gather_csf_scales: s_active and num_experts must be positive");
+    TORCH_CHECK(
+        active_count.is_cuda() && active_expert_ids.is_cuda() && gather_src_slots.is_cuda()
+            && exp_w1s.is_cuda() && exp_w2s.is_cuda() && stg_w1s.is_cuda() && stg_w2s.is_cuda(),
+        "tiered_moe_gather_csf_scales: all tensors must be CUDA");
+    TORCH_CHECK(
+        active_count.is_contiguous() && active_expert_ids.is_contiguous() && gather_src_slots.is_contiguous()
+            && exp_w1s.is_contiguous() && exp_w2s.is_contiguous()
+            && stg_w1s.is_contiguous() && stg_w2s.is_contiguous(),
+        "tiered_moe_gather_csf_scales: all tensors must be contiguous");
+    TORCH_CHECK(
+        exp_w1s.size(0) == num_experts && exp_w2s.size(0) == num_experts,
+        "tiered_moe_gather_csf_scales: expansion scratch leading dim must match num_experts");
+    TORCH_CHECK(
+        stg_w1s.size(0) >= s_active && stg_w2s.size(0) >= s_active,
+        "tiered_moe_gather_csf_scales: staging scale buffers must cover s_active slots");
+    const int64_t b_w1s = exp_w1s[0].numel() * exp_w1s.element_size();
+    const int64_t b_w2s = exp_w2s[0].numel() * exp_w2s.element_size();
+    TORCH_CHECK(
+        b_w1s > 0 && b_w2s > 0 && (b_w1s % 16) == 0 && (b_w2s % 16) == 0,
+        "tiered_moe_gather_csf_scales: per-expert scale byte counts must be positive 16-byte multiples");
+    TORCH_CHECK(
+        stg_w1s[0].numel() * stg_w1s.element_size() == b_w1s
+            && stg_w2s[0].numel() * stg_w2s.element_size() == b_w2s,
+        "tiered_moe_gather_csf_scales: staging and expansion per-expert scale byte counts must match");
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    tiered_moe_gather_csf_scales_kernel<<<752, 256, 0, stream>>>(
+        active_count.data_ptr<int32_t>(),
+        active_expert_ids.data_ptr<int32_t>(),
+        gather_src_slots.data_ptr<int32_t>(),
+        reinterpret_cast<const uint8_t*>(exp_w1s.data_ptr()),
+        reinterpret_cast<const uint8_t*>(exp_w2s.data_ptr()),
+        reinterpret_cast<uint8_t*>(stg_w1s.data_ptr()),
+        reinterpret_cast<uint8_t*>(stg_w2s.data_ptr()),
+        b_w1s,
+        b_w2s,
+        num_experts,
+        s_active);
 }
 
 }  // namespace tiered_moe

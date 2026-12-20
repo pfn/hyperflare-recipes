@@ -690,3 +690,494 @@ def test_kimi3_cross_layer_register_parallel_enforces_reserve_sms(monkeypatch):
 
     arena_ok = _run_case(prev_moe_reserve=6, pipe_blocks=6)
     assert arena_ok.reserve_sms_floor == 6
+
+
+def test_sm121_pc_combine_down_config_bounds_active_sms_and_arch_isolation(monkeypatch):
+    import hyperflare_recipes.components.hyperconnection_combine as hc_comb
+
+    cuda0 = torch.device("cuda:0")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
+    for sms in (4, 32, 40, 44, 48):
+        monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev, s=sms: s)
+        for tokens in (1024, 4096, 8192, 16384):
+            cfg_320 = hc_comb._sm121_pc_combine_down_config(tokens, 2560, 320, cuda0)
+            cfg_256 = hc_comb._sm121_pc_combine_down_config(tokens, 2048, 256, cuda0)
+            assert cfg_320 == (3, 16, 3, 36, sms)
+            assert cfg_256 == (1, 4, 2, 48, sms)
+
+    # Minimum SM floor is 1 + n_split (4 for R=320, 3 for R=256).
+    monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev: 3)
+    assert hc_comb._sm121_pc_combine_down_config(4096, 2560, 320, cuda0) is None
+    assert hc_comb._sm121_pc_combine_down_config(4096, 2048, 256, cuda0) == (1, 4, 2, 48, 3)
+
+    for bad_tokens in (256, 512, 1023, 16385, 32768):
+        assert hc_comb._sm121_pc_combine_down_config(bad_tokens, 2560, 320, cuda0) is None
+        assert hc_comb._sm121_pc_combine_down_config(bad_tokens, 2048, 256, cuda0) is None
+    for bad_pair in ((2560, 256), (2048, 320), (3072, 384), (4096, 512)):
+        assert hc_comb._sm121_pc_combine_down_config(4096, bad_pair[0], bad_pair[1], cuda0) is None
+
+    # Active SM count < 1 + n_split must fall back cleanly.
+    assert hc_comb._sm121_pc_combine_down_config(4096, 2560, 320, torch.device("cpu")) is None
+    for low_sms in (0, 1, 2):
+        monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev, s=low_sms: s)
+        assert hc_comb._sm121_pc_combine_down_config(4096, 2560, 320, cuda0) is None
+        assert hc_comb._sm121_pc_combine_down_config(4096, 2048, 256, cuda0) is None
+
+    # SM120 and SM103 must never select the SM121 producer-consumer path.
+    monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev: 128)
+    for cap in ((12, 0), (10, 3)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
+        assert hc_comb._sm121_pc_combine_down_config(4096, 2560, 320, cuda0) is None
+        assert hc_comb._sm121_pc_combine_down_config(4096, 2048, 256, cuda0) is None
+
+    # Both no-norm kernels keep scalar/strided pointers unspecialized while preserving
+    # 16-byte vector-load specialization on the contiguous 2D [ROWS, H] PROJ_SHARED matrix.
+    expected_unspecialized = {"SHARED_GATE", "INJ", "ROWS", "INJ_STRIDE", "SHARED_GATE_STRIDE"}
+    for kernel in (
+        hc_comb._combine_norm_down_tiled_split4_no_norm.fn,
+        hc_comb._combine_norm_down_pc_splitn_no_norm.fn,
+    ):
+        dns = set(kernel.do_not_specialize)
+        assert expected_unspecialized.issubset(dns)
+        assert "PROJ_SHARED" not in dns
+
+
+def test_warmup_tiled_combine_down_falls_back_on_insufficient_cooperative_occupancy(monkeypatch):
+    import hyperflare_recipes.components.hyperconnection_combine as hc_comb
+
+    class _FakeCudaTensor:
+        def __init__(self, shape, dtype=torch.bfloat16):
+            self.shape = tuple(shape)
+            self.ndim = len(self.shape)
+            self.dtype = dtype
+            self.device = torch.device("cuda:0")
+
+        def stride(self, dim):
+            s = 1
+            for d in self.shape[dim + 1 :]:
+                s *= d
+            return s
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
+    monkeypatch.setattr(hc_comb.torch, "empty", lambda shape, **kw: _FakeCudaTensor(shape, kw.get("dtype", torch.bfloat16)))
+    monkeypatch.setattr(hc_comb.torch, "zeros", lambda shape, **kw: _FakeCudaTensor(shape, kw.get("dtype", torch.int32)))
+
+    tokens, hidden, lowrank = 4096, 2560, 320
+    state = _FakeCudaTensor((tokens, 4 * hidden))
+    block = _FakeCudaTensor((tokens, hidden))
+    inj = _FakeCudaTensor((tokens, 4))
+    gain = _FakeCudaTensor((4 * hidden,), torch.float32)
+    down_w = _FakeCudaTensor((lowrank + 4, 4 * hidden))
+    comb = _FakeCudaTensor((tokens, 4 * hidden))
+    bot = _FakeCudaTensor((tokens, lowrank))
+
+    warmed = []
+    handles_inited = []
+
+    def fake_warmup(fn, args, grid, **opts):
+        warmed.append((fn, grid, dict(opts)))
+        return SimpleNamespace(fn=fn, _init_handles=lambda f=fn: handles_inited.append(f))
+
+    monkeypatch.setattr(hc_comb, "warmup_triton", fake_warmup)
+
+    # Case 1: active_sms == 40, but compiled occupancy reports 0 blocks/SM -> fallback to lockstep.
+    monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev: 40)
+    monkeypatch.setattr(hc_comb, "_pc_compiled_blocks_per_sm", lambda _c: 0)
+    warmed.clear()
+    handles_inited.clear()
+    spec_fallback = hc_comb.warmup_tiled_combine_down_no_norm(
+        state, block, inj, gain, down_w, comb, bot, eps=1e-6, has_next_injection=True
+    )
+    assert "PROD_NUM" not in spec_fallback[1]
+    assert "launch_cooperative_grid" not in spec_fallback[1]
+    assert spec_fallback[0] == ((tokens // 32) * 4, 1, 1)
+    assert spec_fallback[3]["BM"] == 8
+    assert [w[0] for w in warmed] == [
+        hc_comb._combine_norm_down_pc_splitn_no_norm.fn,
+        hc_comb._combine_norm_down_tiled_split4_no_norm.fn,
+        hc_comb._reduce_down_partial_silu.fn,
+    ]
+    assert handles_inited == [hc_comb._combine_norm_down_tiled_split4_no_norm.fn]
+
+    # Case 2: active_sms == 40 and compiled occupancy reports 2 blocks/SM -> select cooperative PC
+    # with 80 CTAs, while also prewarming and loading handles for the lockstep fallback specialization.
+    monkeypatch.setattr(hc_comb, "_pc_compiled_blocks_per_sm", lambda _c: 2)
+    warmed.clear()
+    handles_inited.clear()
+    spec_pc = hc_comb.warmup_tiled_combine_down_no_norm(
+        state, block, inj, gain, down_w, comb, bot, eps=1e-6, has_next_injection=True
+    )
+    assert spec_pc[0] == (80, 1, 1)
+    assert spec_pc[1]["PROD_NUM"] == 3
+    assert spec_pc[1]["PROD_DEN"] == 16
+    assert spec_pc[1]["N_SPLIT"] == 3
+    assert spec_pc[1]["WINDOW"] == 36
+    assert spec_pc[1]["launch_cooperative_grid"] is True
+    assert spec_pc[3]["BM"] == 1
+    assert [w[0] for w in warmed] == [
+        hc_comb._combine_norm_down_pc_splitn_no_norm.fn,
+        hc_comb._combine_norm_down_tiled_split4_no_norm.fn,
+        hc_comb._reduce_down_partial_silu_row1.fn,
+    ]
+    assert warmed[1][1] == ((tokens // 32) * 4, 1, 1)
+    assert "PROD_NUM" not in warmed[1][2]
+    assert "launch_cooperative_grid" not in warmed[1][2]
+    assert handles_inited == [hc_comb._combine_norm_down_tiled_split4_no_norm.fn]
+
+    # Case 3: active_sms == 40 and compiled occupancy reports 1 block/SM (40 >= 4) -> still selects PC at 40 CTAs.
+    monkeypatch.setattr(hc_comb, "_pc_compiled_blocks_per_sm", lambda _c: 1)
+    warmed.clear()
+    spec_1bps = hc_comb.warmup_tiled_combine_down_no_norm(
+        state, block, inj, gain, down_w, comb, bot, eps=1e-6, has_next_injection=True
+    )
+    assert spec_1bps[0] == (40, 1, 1)
+    assert spec_1bps[1]["PROD_NUM"] == 3
+    assert spec_1bps[3]["BM"] == 1
+
+    # Case 4: active_sms == 3 (< 1 + n_split == 4) -> skips PC compilation entirely and uses lockstep.
+    monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev: 3)
+    warmed.clear()
+    spec_gc = hc_comb.warmup_tiled_combine_down_no_norm(
+        state, block, inj, gain, down_w, comb, bot, eps=1e-6, has_next_injection=True
+    )
+    assert "PROD_NUM" not in spec_gc[1]
+    assert spec_gc[3]["BM"] == 8
+    assert [w[0] for w in warmed] == [
+        hc_comb._combine_norm_down_tiled_split4_no_norm.fn,
+        hc_comb._reduce_down_partial_silu.fn,
+    ]
+
+
+def test_pc_combine_down_out_of_resources_and_prelaunch_fallback(monkeypatch):
+    import hyperflare_recipes.components.hyperconnection_combine as hc_comb
+
+    class _FakeCudaTensor:
+        def __init__(self, shape, dtype=torch.bfloat16):
+            self.shape = tuple(shape)
+            self.ndim = len(self.shape)
+            self.dtype = dtype
+            self.device = torch.device("cuda:0")
+
+        def stride(self, dim):
+            s = 1
+            for d in self.shape[dim + 1 :]:
+                s *= d
+            return s
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
+    monkeypatch.setattr(hc_comb.torch, "empty", lambda shape, **kw: _FakeCudaTensor(shape, kw.get("dtype", torch.bfloat16)))
+    monkeypatch.setattr(hc_comb.torch, "zeros", lambda shape, **kw: _FakeCudaTensor(shape, kw.get("dtype", torch.int32)))
+    monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev: 48)
+
+    tokens, hidden, lowrank = 4096, 2560, 320
+    state = _FakeCudaTensor((tokens, 4 * hidden))
+    block = _FakeCudaTensor((tokens, hidden))
+    inj = _FakeCudaTensor((tokens, 4))
+    gain = _FakeCudaTensor((4 * hidden,), torch.float32)
+    down_w = _FakeCudaTensor((lowrank + 4, 4 * hidden))
+    comb = _FakeCudaTensor((tokens, 4 * hidden))
+    bot = _FakeCudaTensor((tokens, lowrank))
+
+    # 1. _pc_compiled_blocks_per_sm catches OutOfResources / RuntimeError and returns 0.
+    class _FailingCompiled:
+        def _init_handles(self):
+            raise hc_comb._TritonOutOfResources(100, 50, "shared memory")
+
+    assert hc_comb._pc_compiled_blocks_per_sm(_FailingCompiled()) == 0
+
+    # 2. warmup_tiled_combine_down_no_norm falls back cleanly when PC warmup raises OutOfResources.
+    warmed = []
+
+    def fake_warmup_oor(fn, args, grid, **opts):
+        warmed.append(fn)
+        if fn is hc_comb._combine_norm_down_pc_splitn_no_norm.fn:
+            raise hc_comb._TritonOutOfResources(100, 50, "shared memory")
+        return SimpleNamespace(fn=fn)
+
+    monkeypatch.setattr(hc_comb, "warmup_triton", fake_warmup_oor)
+    spec_oor = hc_comb.warmup_tiled_combine_down_no_norm(
+        state, block, inj, gain, down_w, comb, bot, eps=1e-6, has_next_injection=True
+    )
+    assert "PROD_NUM" not in spec_oor[1]
+    assert spec_oor[3]["BM"] == 8
+    assert warmed == [
+        hc_comb._combine_norm_down_pc_splitn_no_norm.fn,
+        hc_comb._combine_norm_down_tiled_split4_no_norm.fn,
+        hc_comb._reduce_down_partial_silu.fn,
+    ]
+
+    # 3. Prelaunch check inside _hc_combine_down_pc_splitn sizes grid.x from active_sms * blocks_per_sm
+    #    and falls back to lockstep only when active_sms < 1 + n_split or blocks_per_sm == 0.
+    inv_rms = _FakeCudaTensor((tokens, 4), torch.float32)
+    partial = _FakeCudaTensor((tokens, 4, lowrank + 4), torch.float32)
+    flags = _FakeCudaTensor((36,), torch.int32)
+    fallback_calls = []
+
+    class _FakeLockstep:
+        def __getitem__(self, grid):
+            def _launch(*args, **kwargs):
+                fallback_calls.append((grid, kwargs))
+            return _launch
+
+    monkeypatch.setattr(hc_comb, "_combine_norm_down_tiled_split4_no_norm", _FakeLockstep())
+    pc_launches = []
+
+    class _FakeCompiledPC:
+        def __getitem__(self, grid):
+            def _launch(*args):
+                pc_launches.append(grid)
+            return _launch
+
+    recorded_captures = []
+    monkeypatch.setattr(hc_comb, "warmup_triton", lambda *a, **kw: _FakeCompiledPC())
+    monkeypatch.setattr(
+        hc_comb,
+        "_record_pc_cooperative_capture",
+        lambda compiled, total_ctas, *, n_split, blocks_per_sm=None: recorded_captures.append(
+            (total_ctas, n_split, blocks_per_sm)
+        ),
+    )
+
+    call_args = (
+        state, block, block, inj, inj, gain, down_w, comb, inv_rms, partial, flags,
+        tokens, 4, 4, 1e-6, hidden, 4, lowrank + 4, lowrank + 4, 128, False, 32, 64, 128, False,
+        3, 16, 3, 36,
+    )
+
+    # 3a. Active SM count drops below 1 + n_split (3 < 4) -> lockstep fallback, no PC launch.
+    monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev: 3)
+    monkeypatch.setattr(hc_comb, "_pc_compiled_blocks_per_sm", lambda _c: 2)
+    hc_comb._hc_combine_down_pc_splitn._init_fn(*call_args)
+    assert len(pc_launches) == 0
+    assert len(fallback_calls) == 1
+    assert fallback_calls[-1][0] == ((tokens // 32) * 4,)
+
+    # 3b. Active SM count is 40 but compiled occupancy reports 0 blocks/SM -> lockstep fallback.
+    monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev: 40)
+    monkeypatch.setattr(hc_comb, "_pc_compiled_blocks_per_sm", lambda _c: 0)
+    hc_comb._hc_combine_down_pc_splitn._init_fn(*call_args)
+    assert len(pc_launches) == 0
+    assert len(fallback_calls) == 2
+
+    # 3c. Active SM count of 40, 44, and 48 with 2 blocks/SM launches 80, 88, and 96 CTAs.
+    monkeypatch.setattr(hc_comb, "_pc_compiled_blocks_per_sm", lambda _c: 2)
+    for sms in (40, 44, 48):
+        monkeypatch.setattr(hc_comb, "get_active_sm_count", lambda _dev, s=sms: s)
+        hc_comb._hc_combine_down_pc_splitn._init_fn(*call_args)
+    assert pc_launches == [(80, 1, 1), (88, 1, 1), (96, 1, 1)]
+    assert recorded_captures == [(80, 3, 2), (88, 3, 2), (96, 3, 2)]
+    assert len(fallback_calls) == 2
+
+    # 4. Verify _record_pc_cooperative_capture records clamp_largest_axis + min_compute_sms = 1 + n_split
+    #    when policy tracking is active, and falls back to grid-derived ceil(total_ctas / blocks_per_sm)
+    #    when policy tracking is inactive or unavailable.
+    monkeypatch.undo()
+    from contextlib import contextmanager
+    import threading
+
+    from b12x._lib.utils.device import track_capture_min_compute_sms
+    from ignition.runtime_patches import static_triton as _static_triton
+
+    track_policies = getattr(_static_triton, "track_capture_cooperative_policies", None)
+    if track_policies is None:
+        policy_local = threading.local()
+
+        def _fallback_record_policy(function: int, policy: str) -> None:
+            stack = getattr(policy_local, "stack", None)
+            if stack:
+                stack[-1][int(function)] = policy
+
+        @contextmanager
+        def _fallback_track_policies():
+            entry: dict[int, str] = {}
+            policy_local.stack = [entry]
+            try:
+                yield entry
+            finally:
+                policy_local.stack.pop()
+
+        monkeypatch.setattr(_static_triton, "_CAPTURE_COOPERATIVE_POLICIES_LOCAL", policy_local, raising=False)
+        monkeypatch.setattr(_static_triton, "record_cooperative_grid_policy", _fallback_record_policy, raising=False)
+        track_policies = _fallback_track_policies
+
+    for n_split, fn_handle in ((3, 0x1234), (2, 0x5678)):
+        fake_compiled = SimpleNamespace(function=fn_handle, _init_handles=lambda: None)
+        with track_capture_min_compute_sms() as sm_tr, track_policies() as pol_tr:
+            hc_comb._record_pc_cooperative_capture(fake_compiled, 96, n_split=n_split, blocks_per_sm=2)
+        assert sm_tr["min_compute_sms"] == 1 + n_split
+        assert pol_tr == {fn_handle: "clamp_largest_axis"}
+
+    # Policy tracker inactive (no outer track_policies context) -> conservative grid-derived SM floor.
+    fake_compiled = SimpleNamespace(function=0x9ABC, _init_handles=lambda: None)
+    with track_capture_min_compute_sms() as sm_tr:
+        hc_comb._record_pc_cooperative_capture(fake_compiled, 96, n_split=3, blocks_per_sm=2)
+    assert sm_tr["min_compute_sms"] == 48
+
+    # Policy recorder unavailable -> conservative grid-derived SM floor.
+    monkeypatch.setattr(_static_triton, "record_cooperative_grid_policy", None, raising=False)
+    with track_capture_min_compute_sms() as sm_tr, track_policies() as pol_tr:
+        hc_comb._record_pc_cooperative_capture(fake_compiled, 80, n_split=3, blocks_per_sm=2)
+    assert sm_tr["min_compute_sms"] == 40
+    assert pol_tr == {}
+
+
+@pytest.mark.parametrize(
+    ("stream_overlap", "world_size", "is_roce", "pipe_blocks", "expected_reserve"),
+    [
+        (False, 2, False, 4, 0),
+        (True, 1, False, 4, 0),
+        (True, 2, False, 4, 2),
+        (True, 4, True, 6, 6),
+    ],
+)
+def test_mistral5_overlapped_shortcut_moe_reserves_sms_and_registers_parallel(
+    monkeypatch, stream_overlap, world_size, is_roce, pipe_blocks, expected_reserve,
+):
+    from hyperflare_recipes.recipes.mistral5 import decoder as m5_decoder
+    from hyperflare_recipes.recipes.mistral5 import moe as m5_moe
+
+    monkeypatch.setattr(collectives, "_roce", lambda rt: getattr(rt, "is_roce", False))
+    runtime = (
+        SimpleNamespace(world_size=world_size, is_roce=is_roce, pipe_blocks=pipe_blocks)
+        if world_size > 1
+        else None
+    )
+
+    workspaces = m5_decoder.DecoderWorkspaces.create("cpu", stream_overlap=stream_overlap, runtime=runtime)
+    if stream_overlap:
+        assert workspaces.moe is not workspaces.main
+        assert workspaces.moe.reserve_sms_floor == expected_reserve
+    else:
+        assert workspaces.moe is workspaces.main
+        assert workspaces.moe.reserve_sms_floor == 0
+
+    # Verify PreparedLatentMoE forwards reserve_sms into PreparedRoutedExperts and fails closed when undersized.
+    seen_reserve: list[int] = []
+
+    def fake_plan_execution(*, experts, capacity, **kwargs):
+        seen_reserve.append(capacity.reserve_sms)
+        return SimpleNamespace(
+            capacity=capacity,
+            request=lambda **kw: SimpleNamespace(**kw),
+            scratch_specs=lambda: (),
+        )
+
+    monkeypatch.setattr(moe.fused_moe, "plan_execution", fake_plan_execution)
+    monkeypatch.setattr(moe, "declare", lambda session, requests: None)
+    monkeypatch.setattr(moe, "register_finalizer", lambda session, cb, **kwargs: None)
+    monkeypatch.setattr(moe, "record_numeric_tensor", lambda tensor: None)
+    monkeypatch.setattr(m5_moe, "record_numeric_tensor", lambda tensor: None)
+    monkeypatch.setattr(m5_moe, "UnquantizedProjection", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
+    monkeypatch.setattr(m5_moe, "PreparedRouter", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
+    monkeypatch.setattr(m5_moe, "PreparedTorchRMSNorm", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
+    monkeypatch.setattr(m5_moe, "PreparedUngatedMLP", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
+    monkeypatch.setattr(
+        m5_moe,
+        "PreparedAllReduce",
+        lambda *a, runtime=None, **kw: SimpleNamespace(
+            single=runtime is None,
+            runtime=runtime,
+            plan=SimpleNamespace(name=kw.get("name", "ar")),
+            functional=lambda **f: None,
+        ),
+    )
+
+    moe_cfg = SimpleNamespace(
+        num_experts=8,
+        num_experts_per_tok=2,
+        expert_latent_dim=16,
+        shared_intermediate_dim=32,
+        routed_scale=1.0,
+        renorm_strategy="NORMALIZED_SIGMOID",
+        router_bias_space="score",
+        expert_latent_rms_norm=True,
+    )
+    experts = SimpleNamespace(
+        num_experts=8,
+        has_csf_blocks=False,
+        representation=None,
+        nvfp4_csf=None,
+        plan=SimpleNamespace(activation=SimpleNamespace(outer_scale="tensor")),
+        w1_fp4=None,
+        w2_fp4=None,
+        w1_blockscale=None,
+        w2_blockscale=None,
+        w1_alphas=None,
+        w2_alphas=None,
+        a1_gscale=None,
+        a2_gscale=None,
+        _impl=SimpleNamespace(w1_fp4=None, w2_fp4=None),
+    )
+    weights = SimpleNamespace(
+        gate=torch.zeros((8, 32), dtype=torch.bfloat16),
+        router_biases=torch.zeros((8,), dtype=torch.float32),
+        routed_expert_down_proj=torch.zeros((16, 32), dtype=torch.bfloat16),
+        routed_expert_up_proj=torch.zeros((32, 16), dtype=torch.bfloat16),
+        routed_expert_norm=torch.ones((16,), dtype=torch.bfloat16),
+        experts=experts,
+        shared_experts=SimpleNamespace(
+            w1=torch.zeros((32 // world_size, 32), dtype=torch.bfloat16),
+            w2=torch.zeros((32, 32 // world_size), dtype=torch.bfloat16),
+        ),
+    )
+    scratch = m5_moe.LatentMoEScratch.allocate(4, 32, moe_cfg, "cpu", world_size=world_size)
+    src = torch.zeros((4, 32), dtype=torch.bfloat16)
+    layer = m5_moe.PreparedLatentMoE(
+        weights,
+        moe_cfg,
+        src,
+        src,
+        scratch,
+        session=SimpleNamespace(),
+        name="m5.block3.moe",
+        routed_workspace=workspaces.moe,
+        shared_workspace=workspaces.main,
+        reserve_sms=expected_reserve,
+        runtime=runtime,
+    )
+    assert seen_reserve[-1] == expected_reserve
+    if stream_overlap and world_size > 1:
+        assert layer.shared_all_reduce is not None
+        workspaces.moe.register_parallel(
+            layer.shared_all_reduce.plan,
+            layer.experts.plan,
+            reserve_sms=expected_reserve,
+        )
+        with pytest.raises(ValueError, match="requires at least"):
+            workspaces.moe.register_parallel(
+                SimpleNamespace(name="larger_roce"),
+                layer.experts.plan,
+                reserve_sms=expected_reserve + 2,
+            )
+
+
+@pytest.mark.parametrize(
+    ("stream_overlap", "mode", "device_type", "sm_count", "collective_sms", "expected"),
+    [
+        (False, "decode", "cuda", 188, 0, 0),
+        (True, "prefill", "cuda", 188, 2, 2),
+        (True, "decode", "cpu", 188, 0, 0),
+        (True, "decode", "cuda", 188, 0, 47),
+        (True, "decode", "cuda", 48, 0, 12),
+        (True, "decode", "cuda", 12, 0, 4),
+        (True, "decode", "cuda", 48, 16, 16),
+    ],
+)
+def test_mistral5_decoder_moe_reserve_sms_policy(
+    monkeypatch, stream_overlap, mode, device_type, sm_count, collective_sms, expected,
+):
+    from hyperflare_recipes.recipes.mistral5.decoder import _decoder_moe_reserve_sms
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(multi_processor_count=sm_count),
+    )
+    device = torch.device(device_type, 0) if device_type == "cuda" else torch.device("cpu")
+    got = _decoder_moe_reserve_sms(
+        stream_overlap=stream_overlap,
+        mode=mode,
+        device=device,
+        collective_sms=collective_sms,
+    )
+    assert got == expected

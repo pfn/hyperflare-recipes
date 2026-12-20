@@ -4,7 +4,6 @@
 
 """Prepare Step-5 text, MTP, and image graphs for the shared native runtime."""
 
-import contextlib
 import hashlib
 import json
 from dataclasses import dataclass, field, replace
@@ -28,6 +27,7 @@ from ignition.components.capacity import (
     speculative_token_capacity,
 )
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.paged_resume import PreparedResume
@@ -151,8 +151,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         expert_scale_compression=config.expert_scale_compression, core_storage=core_storage)
     del manifest
     release_unused()
-    transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
     layout = continuation_layout(weights.config, shard, mtp=config.mtp)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if snapshots < 1:
@@ -176,6 +174,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         frame = torch.zeros(1, dtype=torch.int32, device=device)
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
+        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame, shard=shard)
         coordinator = CollectivePreparation(group)
         collective = create_all_reduce_runtime(group, device, max_tokens=max(decode_tokens, draft_tokens),
             hidden_size=weights.config.hidden, element_bytes=4, ipc=core_storage.peer_storage)
@@ -296,7 +295,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         admission_buffers=admission, draft_state=enabled, buffers=private_buffers.cursor())
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled)
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     if config.compile_decoder:
@@ -368,7 +367,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         if hasattr(forward, "encoder"):
             disposable.extend((forward.errors, forward.encoder.scratch_tensors()))
     return PreparedModel(rebuild_weights=declare_weights(weights, components=('embedding', 'norm', 'head', 'draft', 'vision')), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
-        max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
+        max_active=config.max_active, grammar_delivery=grammar_delivery, session=session, server_config=server_config, memory_report=memory,
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
                            *storage_ranges(disposable), *completion.zero_ranges()),
         resources=(scoring, weights, pool, requests, inputs, admission, commands, arena, forwards, prefill_storage,

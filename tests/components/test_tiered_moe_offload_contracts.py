@@ -1116,12 +1116,16 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
         draft_snapshot: object = None
         geometry: object = None
         draft_checkpoint: object = None
+        draft_is_embedded: bool = False
         sm103: object = None
         lcm_shards: object = None
+        trellismx_sidecar_sha256: object = None
+        trellismx_source: object = None
+        policy: object = None
 
-    def _fake_resolve(mode, weights, *, model_tag=None, hub_cache=None):
-        assert mode == "learned"
+    def _fake_resolve(mode, weights, *, model_tag=None, hub_cache=None, include_default_knapsack=False):
         assert weights is None
+        assert mode == "learned" or (mode == "none" and include_default_knapsack)
         return tmp_path / f"{model_tag}_model.safetensors"
 
     monkeypatch.setattr(runtime_mod, "resolve_predictor_weights", _fake_resolve)
@@ -1193,8 +1197,9 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
     assert glm_plan.parameters.tiered_moe_offload.predictor_mode == "auto"
     assert glm_plan.parameters.tiered_moe_offload.predictor_weights is None
 
-    # Exercise deepseek41.recipe.prepare with default --tiered-moe-offload (auto -> learned, TP2).
+    # Exercise deepseek41.recipe.prepare on standard MXFP4 (no TrellisMX sidecar): TP2 keeps learned.
     import ignition.preparation.rank_group as rank_group_mod
+    import hyperflare_recipes.recipes.deepseek41.trellismx as ds41_trellismx
 
     ds41_seen = {}
     ds41_params = replace(
@@ -1226,6 +1231,26 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
     assert ds41_seen["config"].parameters.tiered_moe_offload.predictor_weights == str(tmp_path / "deepseek41_model.safetensors")
     assert ds41_plan.parameters.tiered_moe_offload.predictor_mode == "auto"
     assert ds41_plan.parameters.tiered_moe_offload.predictor_weights is None
+
+    # Exercise deepseek41.recipe.prepare with a TrellisMX sidecar: TP2 resolves auto -> none + knapsack.
+    ds41_tmx_seen = {}
+    tmx_tag = ds41_trellismx.TRELLISMX_PREDICTOR_MODEL_TAG
+    fake_tmx = SimpleNamespace(
+        manifest_sha256="tmxsha0",
+        avg_bpw=3.0,
+        predictor_model_tag=tmx_tag,
+    )
+    monkeypatch.setattr(ds41_trellismx, "resolve_trellismx_source", lambda snap, **kw: fake_tmx)
+    monkeypatch.setattr(
+        rank_group_mod,
+        "prepare_group",
+        lambda snapshot, config, fn, **kw: ds41_tmx_seen.setdefault("config", config),
+    )
+    ds41_recipe.prepare(tmp_path, ds41_plan, compile_forwards=False, kernel_cache=tmp_path, progress=None)
+    assert ds41_tmx_seen["config"].parameters.tiered_moe_offload.predictor_mode == "none"
+    assert ds41_tmx_seen["config"].parameters.tiered_moe_offload.predictor_weights == str(
+        tmp_path / f"{tmx_tag}_model.safetensors"
+    )
 
 
 def test_kimi31_tp8_offload_parameter_contracts_and_dict_runtime_recovery(tmp_path):
@@ -1652,7 +1677,8 @@ def test_unified_resident_child_expands_scales_and_separates_checkpoint_extents(
     specs = att_res.export_kwargs(stream=None, graph_pool=None, core_storage=None, serving_graph_names=())
     assert len(specs["strided_initializers"]) == 1
 
-    # 5. Qwen3.8 rejects --expert-scale-compression csf whenever shared slab extents are active.
+    # 5. Qwen3.8 accepts --expert-scale-compression csf with shared slab extents or offload
+    #    (keeping CSF scales resident in VRAM), including with --force-moe-decode-a16.
     import hyperflare_recipes.recipes.qwen38.recipe as qwen38_recipe
     from hyperflare_recipes.parameters import ExpertScaleCompressionParameters
 
@@ -1673,8 +1699,14 @@ def test_unified_resident_child_expands_scales_and_separates_checkpoint_extents(
         root=qwen_csf_shared,
         command="export",
     )
-    with pytest.raises(UsageError, match="--expert-scale-compression cannot accompany tiered MoE offload"):
-        qwen_csf_shared.validate(qwen_ctx)
+    qwen_csf_shared.validate(qwen_ctx)
+
+    qwen_csf_offload_a16 = replace(
+        qwen_csf_shared,
+        force_moe_decode_a16=True,
+        tiered_moe_offload=replace(qwen_csf_shared.tiered_moe_offload, enabled=True),
+    )
+    qwen_csf_offload_a16.validate(replace(qwen_ctx, root=qwen_csf_offload_a16))
 
 
 def _with_shadow_ctx_keys(
@@ -2921,3 +2953,1780 @@ def test_prepared_tiered_routed_experts_trellis_prefill_uses_prefill_wave_cap_fo
     assert plan_calls == [expected_wave_cap]
     assert wave_calls == [(w, expected_wave_cap) for w in range(expected_k_max)]
     assert len(add_calls) == expected_k_max
+
+
+def test_prepared_tiered_experts_rejects_csf_layout_mismatch_and_forwards_decode_probe(tmp_path, monkeypatch):
+    """Mismatched layout/layer CSF flags raise ValueError, and decode probe receives csf_inline_scales."""
+    import hyperflare_recipes.components.tiered_moe.experts as experts_mod
+    from hyperflare_recipes.components.tiered_moe.experts import PreparedTieredRoutedExperts
+    from hyperflare_recipes.components.tiered_moe.packer import OffloadedLayerScales
+
+    H, I, E, top_k = 256, 256, 4, 2
+    b_w1 = 2 * I * (H // 2)
+    b_w2 = H * (I // 2)
+    slab_bytes = ((b_w1 + b_w2 + 4095) // 4096) * 4096
+
+    def _make_rt(*, layout_csf: bool, layer_csf: bool, direct_pool_nvfp4: bool = True):
+        layout = SimpleNamespace(
+            slab_bytes=slab_bytes,
+            b_w1=b_w1,
+            b_w2=b_w2,
+            b_w1s=0 if layout_csf else 2 * I * (H // 16),
+            b_w2s=0 if layout_csf else H * (I // 16),
+            w1_dtype=torch.uint8,
+            w2_dtype=torch.uint8,
+            atoms_per_expert=0,
+            atom_bytes=0,
+            sfb_aligned_bytes=0,
+            i_atom=0,
+            n64_repack=False,
+            template_rep_spec=None,
+            template_impl_plan=SimpleNamespace(quant_modes=("nvfp4",), activation="silu", w13_layout="w13"),
+            csf_resident_scales=layout_csf,
+        )
+        csf_buf = torch.zeros((64,), dtype=torch.uint8) if layer_csf else None
+        lay = OffloadedLayerScales(
+            a1_gscale=torch.ones((E,), dtype=torch.float32),
+            w1_alphas=torch.ones((E,), dtype=torch.float32),
+            a2_gscale=torch.ones((E,), dtype=torch.float32),
+            w2_alphas=torch.ones((E,), dtype=torch.float32),
+            num_experts=E,
+            hidden_size=H,
+            intermediate_size=I,
+            layer=0,
+            w1_csf=csf_buf,
+            w2_csf=csf_buf,
+        )
+        cfg = TieredMoeConfig(
+            num_layers=1,
+            num_experts=E,
+            hidden_size=H,
+            intermediate_size=I,
+            top_k=top_k,
+            extents_dir=tmp_path / "ext",
+            predictor_mode="none",
+            s_active_decode=8,
+            s_active_prefill=8,
+            max_decode_tokens=4,
+        )
+        return SimpleNamespace(
+            stream_handle=0,
+            is_trellis_p8=False,
+            layout=layout,
+            config=cfg,
+            layer_scales=(lay,),
+            horizons_for_layer=lambda _l: (-1, -1),
+            router_weights=(),
+            router_biases=(),
+            direct_pool_nvfp4=direct_pool_nvfp4,
+            ensure_staging=lambda: object(),
+            staged_experts_weights=object(),
+        )
+
+    src = torch.zeros((2, H), dtype=torch.bfloat16)
+    ids = torch.zeros((2, top_k), dtype=torch.int32)
+    wts = torch.full((2, top_k), 0.5, dtype=torch.float32)
+    out = torch.zeros((2, H), dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="disagree with layout.csf_resident_scales"):
+        PreparedTieredRoutedExperts(
+            src, _make_rt(layout_csf=True, layer_csf=False), 0, ids, wts, out, session=None, name="l0"
+        )
+    with pytest.raises(ValueError, match="disagree with layout.csf_resident_scales"):
+        PreparedTieredRoutedExperts(
+            src, _make_rt(layout_csf=False, layer_csf=True), 0, ids, wts, out, session=None, name="l0"
+        )
+
+    probe_kwargs: list[dict] = []
+
+    def _fake_decode_probe(**kw):
+        probe_kwargs.append(kw)
+        return False
+
+    monkeypatch.setattr(experts_mod, "direct_pool_nvfp4_slab_compatible", lambda *a, **kw: True)
+    monkeypatch.setattr(experts_mod.fused_moe, "nvfp4_decode_tc_direct_pool_supported", _fake_decode_probe)
+    monkeypatch.setattr(
+        experts_mod,
+        "PreparedRoutedExperts",
+        lambda *a, **kw: SimpleNamespace(plan=SimpleNamespace(), binding=None),
+    )
+    import b12x.moe._shared.kernels.nvfp4_decode_tc as decode_tc_mod
+    import b12x._lib.quant.csf_blocks as csf_blocks_mod
+    import b12x._lib.quant.nvfp4_csf as nvfp4_csf_mod
+
+    monkeypatch.setattr(decode_tc_mod, "validate_nvfp4_decode_tc_csf_storage", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        csf_blocks_mod,
+        "BlockStorageLayout",
+        lambda *a, **kw: SimpleNamespace(source_records=16),
+    )
+    monkeypatch.setattr(csf_blocks_mod, "CsfBlockPayload", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(
+        csf_blocks_mod,
+        "Nvfp4CompactBlockPlane",
+        lambda *a, **kw: SimpleNamespace(geometry=(1, 1, 0, 0)),
+    )
+    monkeypatch.setattr(nvfp4_csf_mod, "compile_nvfp4_csf_pair", lambda *a, **kw: object())
+
+    prepared = PreparedTieredRoutedExperts(
+        src, _make_rt(layout_csf=True, layer_csf=True), 0, ids, wts, out, session=None, name="l0"
+    )
+    assert prepared._use_direct_pool_decode is False
+    assert probe_kwargs and probe_kwargs[-1]["csf_inline_scales"] is True
+
+    # Non-CSF paths omit csf_inline_scales entirely so locked flashinfer builds without
+    # inline-CSF direct-pool support remain isolated.
+    import hyperflare_recipes.components.tiered_moe.runtime as runtime_mod
+
+    prefill_probe_kwargs: list[dict] = []
+    monkeypatch.setattr(runtime_mod, "direct_pool_nvfp4_slab_compatible", lambda *a, **kw: True)
+    monkeypatch.setattr(
+        runtime_mod.fused_moe,
+        "nvfp4_prefill_direct_pool_supported",
+        lambda **kw: (prefill_probe_kwargs.append(kw), True)[1],
+    )
+    rt_plain = _make_rt(layout_csf=False, layer_csf=False)
+    assert runtime_mod.supports_direct_pool_nvfp4(rt_plain.config, rt_plain.layout, torch.device("cpu")) is True
+    assert "csf_inline_scales" not in prefill_probe_kwargs[-1]
+
+    rt_csf = _make_rt(layout_csf=True, layer_csf=True)
+    assert runtime_mod.supports_direct_pool_nvfp4(rt_csf.config, rt_csf.layout, torch.device("cpu")) is True
+    assert prefill_probe_kwargs[-1]["csf_inline_scales"] is True
+
+    probe_kwargs.clear()
+    PreparedTieredRoutedExperts(
+        src, rt_plain, 0, ids, wts, out, session=None, name="l0_plain"
+    )
+    assert probe_kwargs and "csf_inline_scales" not in probe_kwargs[-1]
+
+    # A runtime stub omitting direct_pool_nvfp4 fails closed instead of probing direct-pool.
+    probe_kwargs.clear()
+    rt_no_attr = _make_rt(layout_csf=False, layer_csf=False)
+    delattr(rt_no_attr, "direct_pool_nvfp4")
+    p_no_attr = PreparedTieredRoutedExperts(
+        src, rt_no_attr, 0, ids, wts, out, session=None, name="l0_no_attr"
+    )
+    assert p_no_attr._use_direct_pool_decode is False
+    assert probe_kwargs == []
+
+    # _is_layer_zero is a boolean so Dynamo/AOT staged compilation groups non-zero layers
+    # without emitting a strict layer-index guard.
+    from hyperflare_recipes.recipes.qwen38.staged import _moe_structural_tag
+
+    rt_multi = _make_rt(layout_csf=False, layer_csf=False)
+    rt_multi.layer_scales = (rt_multi.layer_scales[0],) * 3
+    p0 = PreparedTieredRoutedExperts(src, rt_multi, 0, ids, wts, out, session=None, name="l0_tag")
+    p1 = PreparedTieredRoutedExperts(src, rt_multi, 1, ids, wts, out, session=None, name="l1_tag")
+    p2 = PreparedTieredRoutedExperts(src, rt_multi, 2, ids, wts, out, session=None, name="l2_tag")
+    assert p0._is_layer_zero is True
+    assert p1._is_layer_zero is False and p2._is_layer_zero is False
+    tag = lambda p: _moe_structural_tag(
+        SimpleNamespace(experts=p, concurrent_shared=None, _packed_router_gate=False),
+        rt_multi,
+    )
+    assert tag(p0) != tag(p1)
+    assert tag(p1) == tag(p2)
+
+
+def test_packer_releases_cpu_scale_caches_after_load_finalize_and_close(tmp_path):
+    """Packer drops per-layer and full CPU scale caches (including CSF planes) once materialized or finalized."""
+    L, E, H, I = 2, 4, 64, 64
+    cfg = TieredMoeConfig(
+        num_layers=L,
+        num_experts=E,
+        hidden_size=H,
+        intermediate_size=I,
+        top_k=2,
+        extents_dir=tmp_path / "csf_cache_release",
+    )
+
+    def _make_fake_csf_experts(seed: int):
+        g = torch.Generator().manual_seed(seed)
+        w1 = torch.randint(0, 256, (E, 2 * I, H // 2), dtype=torch.uint8, generator=g)
+        w2 = torch.randint(0, 256, (E, H, I // 2), dtype=torch.uint8, generator=g)
+        csf1 = torch.randint(0, 256, (128,), dtype=torch.uint8, generator=g)
+        csf2 = torch.randint(0, 256, (96,), dtype=torch.uint8, generator=g)
+        impl = SimpleNamespace(
+            w1_fp4=w1,
+            w2_fp4=w2,
+            w1_blockscale=None,
+            w2_blockscale=None,
+            a1_gscale=torch.ones((E,), dtype=torch.float32),
+            w1_alphas=torch.ones((E,), dtype=torch.float32),
+            a2_gscale=torch.ones((E,), dtype=torch.float32),
+            w2_alphas=torch.ones((E,), dtype=torch.float32),
+            representation=None,
+            a4_prefill_scales=False,
+            nvfp4_csf=SimpleNamespace(
+                first=SimpleNamespace(scales=SimpleNamespace(storage=csf1)),
+                second=SimpleNamespace(scales=SimpleNamespace(storage=csf2)),
+            ),
+            plan=SimpleNamespace(quant_modes=("nvfp4",), activation="silu", w13_layout="w13"),
+        )
+        return SimpleNamespace(
+            _impl=impl,
+            plan=SimpleNamespace(geometry=SimpleNamespace(num_experts=E)),
+            num_experts=E,
+            hidden_size=H,
+            intermediate_size=I,
+        )
+
+    packer1 = TieredExpertExtentPacker(cfg)
+    for l in range(L):
+        packer1.ingest_layer(l, _make_fake_csf_experts(l + 1), device=torch.device("cpu"))
+    assert len(packer1._scales_to_save) == L
+    packer1.finalize()
+    assert packer1._scales_to_save == []
+    assert packer1._cached_scales_cpu is None
+
+    packer2 = TieredExpertExtentPacker(cfg)
+    packer2.ingest_layer(0, _make_fake_csf_experts(1), device=torch.device("cpu"))
+    assert packer2.can_reuse_cached_scales(1)
+    packer2.load_cached_layer(1, device=torch.device("cpu"))
+    assert packer2._cached_scales_cpu is not None
+    assert packer2._cached_scales_cpu[1] is None
+    assert not packer2.can_reuse_cached_scales(1)
+    packer2.finalize()
+    assert packer2._scales_to_save == []
+    assert packer2._cached_scales_cpu is None
+
+    packer3 = TieredExpertExtentPacker(cfg)
+    packer3.ingest_layer(0, _make_fake_csf_experts(1), device=torch.device("cpu"))
+    packer3.close()
+    assert packer3._scales_to_save == []
+    assert packer3._cached_scales_cpu is None
+
+
+def test_create_prefill_dma_all_reduce_runtime_helper(monkeypatch):
+    """Shared prefill DMA helper returns None under AsyncTransfer and delegates otherwise."""
+    import hyperflare_recipes.components.collectives as collectives_mod
+
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        collectives_mod,
+        "create_dma_all_reduce_runtime",
+        lambda group, device, **kw: (calls.append(kw), "dma-rt")[1],
+    )
+    assert (
+        collectives_mod.create_prefill_dma_all_reduce_runtime(
+            object(),
+            torch.device("cpu"),
+            max_tokens=4096,
+            hidden_size=2560,
+            async_transfer_enabled=True,
+        )
+        is None
+    )
+    assert calls == []
+    assert (
+        collectives_mod.create_prefill_dma_all_reduce_runtime(
+            object(),
+            torch.device("cpu"),
+            max_tokens=4096,
+            hidden_size=2560,
+            async_transfer_enabled=False,
+        )
+        == "dma-rt"
+    )
+    assert len(calls) == 1
+
+
+def test_tiered_moe_direct_pool_uses_only_public_b12x_preparation_apis():
+    import ast
+
+    def _private_b12x_targets(node: ast.AST) -> list[str]:
+        if isinstance(node, ast.ImportFrom) and node.module:
+            targets = [node.module]
+        elif isinstance(node, ast.Import):
+            targets = [alias.name for alias in node.names]
+        else:
+            return []
+        return [
+            t
+            for t in targets
+            if t.startswith("b12x.moe._shared") or t.startswith("b12x._lib")
+        ]
+
+    def _parent_map(tree: ast.AST) -> dict[ast.AST, ast.AST]:
+        parents: dict[ast.AST, ast.AST] = {}
+        for parent in ast.walk(tree):
+            for child in ast.iter_child_nodes(parent):
+                parents[child] = parent
+        return parents
+
+    def _enclosing_names(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> list[str]:
+        names: list[str] = []
+        cur = parents.get(node)
+        while cur is not None:
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.append(cur.name)
+            cur = parents.get(cur)
+        return names
+
+    root = Path(__file__).resolve().parents[2] / "hyperflare_recipes" / "components" / "tiered_moe"
+    for name in ("experts.py", "runtime.py"):
+        src = (root / name).read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=name)
+        parents = _parent_map(tree)
+        for node in ast.walk(tree):
+            private = _private_b12x_targets(node)
+            assert not private, f"{name} must not import private b12x modules: {private}"
+            if isinstance(node, ast.ClassDef):
+                assert node.name not in {"_DirectPoolPlan", "_DirectPoolMemoryRequirements"}
+            elif isinstance(node, ast.FunctionDef) and node.name == "__getstate__":
+                assert name == "runtime.py" and _enclosing_names(node, parents) == ["TieredMoeRuntime"], (
+                    f"unexpected __getstate__ in {name}: {_enclosing_names(node, parents)}"
+                )
+
+    # ops.py hosts the resident/staged CSF helpers whose b12x storage/decompression
+    # primitives do not yet have public fused_moe wrappers. Keep that surface
+    # explicitly bounded so no other helper in ops.py introduces private b12x imports
+    # or custom pickling hooks.
+    ops_allowed_private_import_scopes = {
+        "_op_expand_csf_scales",
+        "validate_and_slice_resident_csf",
+        "precompile_staged_csf_scales",
+    }
+    ops_tree = ast.parse((root / "ops.py").read_text(encoding="utf-8"), filename="ops.py")
+    ops_parents = _parent_map(ops_tree)
+    for node in ast.walk(ops_tree):
+        private = _private_b12x_targets(node)
+        if private:
+            scopes = _enclosing_names(node, ops_parents)
+            assert any(s in ops_allowed_private_import_scopes for s in scopes), (
+                f"ops.py private b12x import {private} outside allowlisted CSF helpers: {scopes}"
+            )
+        if isinstance(node, ast.FunctionDef) and node.name == "__getstate__":
+            assert _enclosing_names(node, ops_parents) == ["_RetainedProgramHandle"], (
+                f"unexpected __getstate__ in ops.py: {_enclosing_names(node, ops_parents)}"
+            )
+
+
+def test_qwen38_offload_restores_prefill128_and_rectangular_low_concurrency_spec():
+    from dataclasses import replace
+
+    from ignition.cli import parse_args, preparation
+    from ignition.registry import ResolvedModel
+
+    from hyperflare_recipes.parameters import TieredMoeOffloadParameters
+    from hyperflare_recipes.recipes import recipes
+    from hyperflare_recipes.recipes.qwen38.bootstrap import PreparationConfig
+    from hyperflare_recipes.recipes.qwen38.recipe import QWEN4_35B_RECIPE
+
+    base = PreparationConfig(parameters=QWEN4_35B_RECIPE.parameters)
+    assert base.prefill_capacities[0] == 256
+    assert base.packed_verification is True
+
+    # End-to-end CLI resolution verifies TieredMoeOffloadParameters.adjust_resolved
+    # clears speculation.graph_budget to None and disables packed verification for
+    # low-concurrency offload without manual parameter overrides.
+    model = ResolvedModel(QWEN4_35B_RECIPE, QWEN4_35B_RECIPE.checkpoints[0], None)
+    args_offload = parse_args(
+        ["export", "qwen4-35b-a3b", "--enable-offload", "--offload-only"],
+        recipes=recipes(),
+    )
+    resolved_offload = preparation.resolve_parameters(model, args_offload, None)
+    assert resolved_offload.speculation.graph_budget is None
+    offload_cli = PreparationConfig(parameters=resolved_offload)
+    assert offload_cli.prefill_capacities[0] == 128
+    assert offload_cli.packed_verification is False
+    assert (1, 2, 2) in offload_cli.speculative_round_shapes
+    assert (2, 3, 6) in offload_cli.speculative_round_shapes
+    assert (4, 2, 8) in offload_cli.speculative_round_shapes
+
+    # Explicit --speculative-graph-budget preserves packed verification.
+    args_budget = parse_args(
+        [
+            "export",
+            "qwen4-35b-a3b",
+            "--enable-offload",
+            "--offload-only",
+            "--speculative-graph-budget",
+            "16",
+        ],
+        recipes=recipes(),
+    )
+    resolved_budget = preparation.resolve_parameters(model, args_budget, None)
+    assert resolved_budget.speculation.graph_budget == 16
+    assert PreparationConfig(parameters=resolved_budget).packed_verification is True
+
+    # High-concurrency offload keeps packed verification when max_active > 4.
+    offload_c8 = PreparationConfig(
+        parameters=replace(
+            base.parameters,
+            max_concurrency=8,
+            tiered_moe_offload=TieredMoeOffloadParameters(enabled=True, offload_only=True),
+            speculation=replace(base.parameters.speculation, graph_budget=None),
+        )
+    )
+    assert offload_c8.prefill_capacities[0] == 128
+    assert offload_c8.packed_verification is True
+
+
+def test_direct_pool_scratch_nbytes_requires_single_uint8_spec():
+    from hyperflare_recipes.components.tiered_moe.experts import _direct_pool_scratch_nbytes
+
+    good = (SimpleNamespace(dtype=torch.uint8, nbytes=4096),)
+    assert _direct_pool_scratch_nbytes(good) == 4096
+    assert _direct_pool_scratch_nbytes((SimpleNamespace(dtype=torch.uint8, nbytes=0),)) == 0
+    for bad in (
+        (),
+        (SimpleNamespace(dtype=torch.uint8, nbytes=16), SimpleNamespace(dtype=torch.uint8, nbytes=16)),
+        (SimpleNamespace(dtype=torch.int32, nbytes=16),),
+    ):
+        with pytest.raises(ValueError, match="one prepared byte workspace"):
+            _direct_pool_scratch_nbytes(bad)
+
+
+def test_direct_pool_scratch_requires_finalization_before_execution():
+    experts = PreparedTieredRoutedExperts.__new__(PreparedTieredRoutedExperts)
+    experts.scratch = None
+    experts.workspace_nbytes = None
+    experts.preparation_arena = object()
+
+    with pytest.raises(RuntimeError, match="must be finalized before execution"):
+        experts._direct_pool_scratch(torch.device("cpu"))
+
+    # Functional finalization allows a legitimately 0-byte uint8 scratch spec.
+    experts.plan = SimpleNamespace(scratch_specs=lambda: (SimpleNamespace(dtype=torch.uint8, nbytes=0),))
+    experts._finalize_direct_pool_functional()
+    assert experts.workspace_nbytes == 0
+    assert experts.scratch is None
+    assert experts.preparation_arena is None
+    zero_buf = experts._direct_pool_scratch(torch.device("cpu"))
+    assert zero_buf.dtype == torch.uint8 and zero_buf.shape == (0,)
+
+    # Functional finalization with non-zero bytes allocates the planned size.
+    experts.plan = SimpleNamespace(scratch_specs=lambda: (SimpleNamespace(dtype=torch.uint8, nbytes=64),))
+    experts._finalize_direct_pool_functional()
+    sized_buf = experts._direct_pool_scratch(torch.device("cpu"))
+    assert sized_buf.dtype == torch.uint8 and sized_buf.shape == (64,)
+
+    # Bound mode returns the pre-allocated ScratchArena tensor directly.
+    bound = torch.empty((64,), dtype=torch.uint8)
+    experts.scratch = bound
+    assert experts._direct_pool_scratch(torch.device("cpu")) is bound
+
+
+def test_prepared_tiered_routed_experts_rejects_invalid_reserve_sms(tmp_path):
+    cfg = TieredMoeConfig(
+        num_layers=1,
+        num_experts=8,
+        hidden_size=64,
+        intermediate_size=64,
+        top_k=2,
+        extents_dir=tmp_path / "ext",
+        predictor_mode="none",
+    )
+    rt = SimpleNamespace(
+        stream_handle=0,
+        is_trellis_p8=False,
+        layout=SimpleNamespace(slab_bytes=256, b_w1=64, b_w2=64, b_w1s=16, b_w2s=16),
+        config=cfg,
+        layer_scales=(_dummy_scales(layer=0),),
+        horizons_for_layer=lambda _layer: (-1, -1),
+        router_weights=(),
+        router_biases=(),
+    )
+    src = torch.zeros((2, 64), dtype=torch.bfloat16)
+    ids = torch.zeros((2, 2), dtype=torch.int32)
+    wts = torch.full((2, 2), 0.5, dtype=torch.float32)
+    out = torch.zeros((2, 64), dtype=torch.bfloat16)
+    for bad in (-1, True, 1.5):
+        with pytest.raises(ValueError, match="reserve_sms"):
+            PreparedTieredRoutedExperts(
+                src, rt, 0, ids, wts, out, session=None, name="l0.experts", reserve_sms=bad
+            )
+
+
+def test_overlapped_p8_decode_disables_ram_writeback_to_avoid_ring_race(monkeypatch):
+    from hyperflare_recipes.components.tiered_moe import experts as experts_mod
+
+    assert experts_mod._P8_UNPACK_ARITY == 6
+    assert experts_mod._ENABLE_RAM_WRITEBACK_ARG_INDEX == 5
+
+    recorded_wait_calls: list[tuple[object, ...]] = []
+    monkeypatch.setattr(experts_mod, "_op_demand_and_remap", lambda *args: None)
+    monkeypatch.setattr(experts_mod, "_op_fork_direct_prefetch", lambda *args: None)
+    monkeypatch.setattr(experts_mod, "_op_wait_and_bind_p8", lambda *args: recorded_wait_calls.append(args))
+
+    device_pool = torch.zeros((4,), dtype=torch.uint8)
+    unpack_scratch = torch.zeros((4,), dtype=torch.uint8)
+    ram_slot_byte_off = torch.zeros((4,), dtype=torch.int64)
+
+    def _make_experts(*, predictor_mode: str) -> PreparedTieredRoutedExperts:
+        rt = SimpleNamespace(
+            config=SimpleNamespace(
+                num_experts=8,
+                predictor_mode=predictor_mode,
+                router_score_code=0,
+                max_bg_inflight=4,
+            ),
+            vram_slot_byte_off=torch.zeros((4,), dtype=torch.int64),
+            ram_slot_byte_off=ram_slot_byte_off,
+            expert_rate_all=torch.zeros((4,), dtype=torch.int32),
+            rate_bytes=torch.zeros((4,), dtype=torch.int64),
+            num_rates=2,
+            device_pool=device_pool,
+            trellis_unpack_scratch=unpack_scratch,
+            dir_meta=torch.zeros((16,), dtype=torch.int32),
+            _state_reads=torch.zeros((1,), dtype=torch.int32),
+            active_count=torch.zeros((1,), dtype=torch.int32),
+            _active_reads=(torch.zeros((1,), dtype=torch.int32),),
+            feat_scratch=torch.zeros((1,), dtype=torch.int32),
+            _pred_reads=torch.zeros((1,), dtype=torch.int32),
+            cache_dir=1234,
+        )
+        experts = PreparedTieredRoutedExperts.__new__(PreparedTieredRoutedExperts)
+        experts.runtime = rt
+        experts._is_trellis_p8 = True
+        experts._atoms_per_expert = 2
+        experts._atom_bytes = 64
+        experts._sfb_bytes = 16
+        experts._hidden_size = 64
+        experts.is_tiled_prefill = False
+        experts._use_direct_pool_decode = False
+        experts._slab_bytes = 128
+        experts.tokens = 2
+        experts._has_tl_dma = True
+        experts._layer_handle = 0
+        experts.s_active = 4
+        experts._w_router_dma = torch.zeros((1,))
+        experts._bias_dma = torch.zeros((1,))
+        experts._w_router_nvme = torch.zeros((1,))
+        experts._bias_nvme = torch.zeros((1,))
+        experts._tl_dma_handle = 1
+        experts._m_dma = 2
+        experts._tl_nvme_handle = -1
+        experts._m_nvme = 0
+        experts._w_eff = 1.0
+        experts.stream_handle = 42
+        experts._layer_w13_base_upload = torch.zeros((4,), dtype=torch.int64)
+        experts._layer_w2_base = torch.zeros((4,), dtype=torch.int64)
+        experts.staged = lambda src, local_ids, local_weights, **kwargs: src
+        return experts
+
+    src = torch.zeros((2, 64), dtype=torch.bfloat16)
+    ids = torch.zeros((2, 2), dtype=torch.int32)
+    wts = torch.full((2, 2), 0.5, dtype=torch.float32)
+
+    # Overlapped predictor decode path must force enable_ram_writeback=0 to prevent
+    # concurrent AsyncTransfer ring mutation (hdr->cmd_tail / dir_meta[9,11]) with the predictor stream.
+    overlapped = _make_experts(predictor_mode="direct")
+    out, pending = overlapped(src, ids, wts, defer_join=True)
+    assert out is src and pending is not None
+    assert len(recorded_wait_calls) == 1
+    overlapped_unpack = recorded_wait_calls[0][-experts_mod._P8_UNPACK_ARITY :]
+    assert overlapped_unpack[:5] == (device_pool, unpack_scratch, ram_slot_byte_off, 2, 64)
+    assert overlapped_unpack[experts_mod._ENABLE_RAM_WRITEBACK_ARG_INDEX] == 0
+
+    # Non-overlapped decode path preserves enable_ram_writeback=1 for multi-atom canonical population.
+    non_overlapped = _make_experts(predictor_mode="none")
+    out_sync, pending_sync = non_overlapped(src, ids, wts, defer_join=True)
+    assert out_sync is src and pending_sync is None
+    assert len(recorded_wait_calls) == 2
+    sync_unpack = recorded_wait_calls[1][-experts_mod._P8_UNPACK_ARITY :]
+    assert sync_unpack[:5] == (device_pool, unpack_scratch, ram_slot_byte_off, 2, 64)
+    assert sync_unpack[experts_mod._ENABLE_RAM_WRITEBACK_ARG_INDEX] == 1
+
+
+def test_direct_pool_nvfp4_non_silu_activations_and_ungated_csf_contracts(monkeypatch):
+    """Direct-pool slab checks, runtime probes, CSF validation, and decode planning forward non-SiLU activations."""
+    from types import SimpleNamespace
+    import hyperflare_recipes.components.tiered_moe.experts as experts_mod
+    import hyperflare_recipes.components.tiered_moe.ops as ops_mod
+    import hyperflare_recipes.components.tiered_moe.runtime as runtime_mod
+
+    H, inter, E, top_k = 512, 256, 8, 2
+
+    def _make_layout(*, activation, w13_layout, csf_resident=False, w1_rows_override=None,
+                     swiglu_limit=None, swiglu_clamp_after_silu=False, swiglu_alpha=None, swiglu_beta=None):
+        w1_rows = (inter if activation == "relu2" else 2 * inter) if w1_rows_override is None else w1_rows_override
+        b_w1 = w1_rows * (H // 2)
+        b_w2 = H * (inter // 2)
+        b_w1s = 0 if csf_resident else w1_rows * (H // 16)
+        b_w2s = 0 if csf_resident else H * (inter // 16)
+        slab_bytes = ((b_w1 + b_w2 + b_w1s + b_w2s + 255) // 256) * 256
+        return SimpleNamespace(
+            b_w1=b_w1,
+            b_w2=b_w2,
+            b_w1s=b_w1s,
+            b_w2s=b_w2s,
+            slab_bytes=slab_bytes,
+            w1_dtype=torch.uint8,
+            w2_dtype=torch.uint8,
+            csf_resident_scales=csf_resident,
+            template_impl_plan=SimpleNamespace(
+                quant_modes=("nvfp4",),
+                activation=activation,
+                w13_layout=w13_layout,
+                swiglu_limit=swiglu_limit,
+                swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_beta=swiglu_beta,
+            ),
+        )
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
+    cuda_dev = torch.device("cuda:0")
+
+    # Slab compatibility uses w1_rows = inter for ungated relu2 and 2 * inter for gated swigluoai_uninterleave.
+    relu2_layout = _make_layout(activation="relu2", w13_layout="w13")
+    relu2_wrong_rows = _make_layout(activation="relu2", w13_layout="w13", w1_rows_override=2 * inter)
+    oai_layout = _make_layout(
+        activation="swigluoai_uninterleave", w13_layout="w31",
+        swiglu_limit=7.0, swiglu_alpha=1.702, swiglu_beta=1.0,
+    )
+    unknown_layout = _make_layout(activation="unknown_act", w13_layout="w13")
+    assert runtime_mod.direct_pool_nvfp4_slab_compatible(
+        relu2_layout, hidden=H, inter=inter, device=cuda_dev, csf_resident=False
+    ) is True
+    assert runtime_mod.direct_pool_nvfp4_slab_compatible(
+        relu2_wrong_rows, hidden=H, inter=inter, device=cuda_dev, csf_resident=False
+    ) is False
+    assert runtime_mod.direct_pool_nvfp4_slab_compatible(
+        oai_layout, hidden=H, inter=inter, device=cuda_dev, csf_resident=False
+    ) is True
+    assert runtime_mod.direct_pool_nvfp4_slab_compatible(
+        unknown_layout, hidden=H, inter=inter, device=cuda_dev, csf_resident=False
+    ) is False
+
+    # supports_direct_pool_nvfp4 enables direct-pool decode for swigluoai_uninterleave and relu2
+    # even though prefill direct-pool remains silu-only.
+    cfg = SimpleNamespace(
+        hidden_size=H, intermediate_size=inter, num_experts=E, top_k=top_k,
+        s_active_decode=E, s_active_prefill=E, max_decode_tokens=8, predictor_mode="none",
+    )
+    assert runtime_mod.supports_direct_pool_nvfp4(cfg, oai_layout, cuda_dev) is True
+    assert runtime_mod.supports_direct_pool_nvfp4(cfg, relu2_layout, cuda_dev) is True
+    assert runtime_mod.supports_direct_pool_nvfp4(
+        cfg, _make_layout(activation="relu2", w13_layout="w13", csf_resident=True), cuda_dev
+    ) is True
+
+    # validate_and_slice_resident_csf validates rows=inter for relu2 and rows=2*inter for swigluoai_uninterleave.
+    import b12x._lib.quant.csf_blocks as csf_blocks_mod
+    import b12x.moe._shared.kernels.nvfp4_decode_tc as decode_tc_mod
+
+    validated_rows: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        decode_tc_mod,
+        "validate_nvfp4_decode_tc_csf_storage",
+        lambda _t, *, rows, columns, num_experts, device, name: validated_rows.append((name, rows)),
+    )
+    monkeypatch.setattr(
+        csf_blocks_mod,
+        "BlockStorageLayout",
+        lambda rows, cols, experts, fmt, group_records=True: SimpleNamespace(source_records=16),
+    )
+    dummy_csf = torch.zeros((64,), dtype=torch.uint8)
+    ops_mod.validate_and_slice_resident_csf(
+        dummy_csf, dummy_csf, hidden=H, inter=inter, num_experts=E, device=torch.device("cpu"), activation="relu2"
+    )
+    assert validated_rows[:2] == [("w1_csf", inter), ("w2_csf", H)]
+    validated_rows.clear()
+    ops_mod.validate_and_slice_resident_csf(
+        dummy_csf, dummy_csf, hidden=H, inter=inter, num_experts=E, device=torch.device("cpu"),
+        activation="swigluoai_uninterleave",
+    )
+    assert validated_rows[:2] == [("w1_csf", 2 * inter), ("w2_csf", H)]
+
+    # PreparedTieredRoutedExperts passes activation, swiglu_alpha, swiglu_beta into Nvfp4DecodeTcDirectPoolInvocation.
+    captured_invocations: list[object] = []
+
+    def _fake_plan_decode(invocation, *, device=None):
+        captured_invocations.append(invocation)
+        return SimpleNamespace(
+            request=lambda **kw: SimpleNamespace(name=kw["name"]),
+            scratch_specs=lambda: (),
+        )
+
+    monkeypatch.setattr(experts_mod, "direct_pool_nvfp4_slab_compatible", lambda *a, **kw: True)
+    monkeypatch.setattr(experts_mod.fused_moe, "plan_nvfp4_decode_tc_direct_pool", _fake_plan_decode)
+    monkeypatch.setattr(experts_mod, "declare", lambda *a, **kw: None)
+    monkeypatch.setattr(experts_mod, "register_finalizer", lambda *a, **kw: None)
+
+    for act, layout_name, alpha, beta, limit, csf_res in (
+        ("swigluoai_uninterleave", "w31", 1.702, 1.0, 7.0, True),
+        ("relu2", "w13", None, None, None, True),
+    ):
+        lay = SimpleNamespace(
+            a1_gscale=torch.ones((E,), dtype=torch.float32),
+            w1_alphas=torch.ones((E,), dtype=torch.float32),
+            a2_gscale=torch.ones((E,), dtype=torch.float32),
+            w2_alphas=torch.ones((E,), dtype=torch.float32),
+            w1_csf=dummy_csf if csf_res else None,
+            w2_csf=dummy_csf if csf_res else None,
+        )
+        rt = SimpleNamespace(
+            stream_handle=0,
+            is_trellis_p8=False,
+            layout=_make_layout(
+                activation=act, w13_layout=layout_name, csf_resident=csf_res,
+                swiglu_limit=limit, swiglu_alpha=alpha, swiglu_beta=beta,
+            ),
+            config=cfg,
+            layer_scales=(lay,),
+            horizons_for_layer=lambda _l: (-1, -1),
+            router_weights=(),
+            router_biases=(),
+            direct_pool_nvfp4=True,
+            device_pool=torch.zeros((16,), dtype=torch.uint8),
+            ensure_staging=lambda: object(),
+            staged_experts_weights=object(),
+        )
+        src = torch.zeros((2, H), dtype=torch.bfloat16)
+        ids = torch.zeros((2, top_k), dtype=torch.int32)
+        wts = torch.full((2, top_k), 0.5, dtype=torch.float32)
+        out = torch.zeros((2, H), dtype=torch.bfloat16)
+        prepared = experts_mod.PreparedTieredRoutedExperts(
+            src, rt, 0, ids, wts, out, session=None, name=f"dp_{act}",
+        )
+        assert prepared._use_direct_pool_decode is True
+        inv = captured_invocations[-1]
+        assert inv.activation == act
+        assert inv.w13_layout == layout_name
+        assert inv.swiglu_limit == limit
+        assert inv.swiglu_alpha == alpha
+        assert inv.swiglu_beta == beta
+        assert inv.csf_inline_scales is csf_res
+
+    # direct_pool_nvfp4_w13_layout maps w31 -> w13 when slabs were already normalized in place,
+    # while leaving template_impl_plan.w13_layout intact for staged b12x validation.
+    import hyperflare_recipes.components.tiered_moe.packer as packer_mod
+
+    norm_layout = SimpleNamespace(
+        template_impl_plan=SimpleNamespace(w13_layout="w31"),
+        template_w13_normalized=True,
+    )
+    raw_layout = SimpleNamespace(
+        template_impl_plan=SimpleNamespace(w13_layout="w31"),
+        template_w13_normalized=False,
+    )
+    assert runtime_mod.direct_pool_nvfp4_w13_layout(norm_layout) == "w13"
+    assert runtime_mod.direct_pool_nvfp4_w13_layout(raw_layout) == "w31"
+
+    # direct_pool_nvfp4_probe_kwargs forwards alpha/beta to both probes and limit/clamp only to decode.
+    pre_kw, dec_kw = runtime_mod.direct_pool_nvfp4_probe_kwargs(
+        oai_layout.template_impl_plan, csf_resident=True
+    )
+    assert pre_kw == {"csf_inline_scales": True, "swiglu_alpha": 1.702, "swiglu_beta": 1.0}
+    assert dec_kw == {
+        "csf_inline_scales": True,
+        "swiglu_alpha": 1.702,
+        "swiglu_beta": 1.0,
+        "swiglu_limit": 7.0,
+    }
+
+    # _scale_layout_metadata sizes CSF fallback staging buffers using activation-aware w1_rows
+    # and 128x4 F8_128x4 swizzle padding (relu2 uses inter rows; gated silu TP4 inter=160 pads 320 -> 384).
+    relu2_packer = packer_mod.TieredExpertExtentPacker(
+        packer_mod.TieredMoeConfig(
+            num_layers=1, num_experts=E, hidden_size=512, intermediate_size=256, top_k=top_k,
+            extents_dir="/tmp/unused_relu2",
+        )
+    )
+    w1s_shape, w2s_shape, w1s_dtype, w2s_dtype = relu2_packer._scale_layout_metadata(
+        SimpleNamespace(plan=SimpleNamespace(activation="relu2"), w1_blockscale=None, w2_blockscale=None),
+        None,
+        None,
+        csf_resident=True,
+    )
+    assert (w1s_shape, w2s_shape, w1s_dtype, w2s_dtype) == (
+        (256, 32), (512, 16), torch.float8_e4m3fn, torch.float8_e4m3fn,
+    )
+    qwen_tp4_packer = packer_mod.TieredExpertExtentPacker(
+        packer_mod.TieredMoeConfig(
+            num_layers=1, num_experts=512, hidden_size=2560, intermediate_size=160, top_k=8,
+            extents_dir="/tmp/unused_qwen_tp4",
+        )
+    )
+    w1s_tp4, w2s_tp4, _, _ = qwen_tp4_packer._scale_layout_metadata(
+        SimpleNamespace(plan=SimpleNamespace(activation="silu"), w1_blockscale=None, w2_blockscale=None),
+        None,
+        None,
+        csf_resident=True,
+    )
+    assert (w1s_tp4, w2s_tp4) == ((384, 160), (2560, 12))
+
+    # _op_expand_csf_scales accepts 128x4 padded exp_w1s for non-128-aligned 2*inter (e.g. inter=160 -> 384 rows)
+    # and rejects mismatched gated vs ungated storage sizes.
+    import b12x._lib.quant.nvfp4_csf as nvfp4_csf_mod
+
+    recorded_planes: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        ops_mod,
+        "_kernel_mod",
+        lambda _cache_dir: SimpleNamespace(
+            tiered_moe_mask_csf_active_ids=lambda *a: None,
+            tiered_moe_gather_csf_scales=lambda *a: None,
+        ),
+    )
+    monkeypatch.setattr(
+        csf_blocks_mod,
+        "CsfBlockPayload",
+        lambda buf, *, rows, columns, num_experts, **kw: SimpleNamespace(
+            rows=rows, columns=columns, num_experts=num_experts,
+        ),
+    )
+    monkeypatch.setattr(
+        csf_blocks_mod,
+        "Nvfp4CompactBlockPlane",
+        lambda payload: SimpleNamespace(geometry=(payload.rows, payload.columns)),
+    )
+    monkeypatch.setattr(
+        nvfp4_csf_mod,
+        "compile_nvfp4_csf_pair",
+        lambda g1, g2, _is64: recorded_planes.extend((g1, g2)) or object(),
+    )
+    monkeypatch.setattr(nvfp4_csf_mod, "decode_nvfp4_csf_pair", lambda *a, **kw: None)
+
+    stub_i32 = torch.zeros((4,), dtype=torch.int32)
+    stub_u8 = torch.zeros((4,), dtype=torch.uint8)
+    padded_tp4_w1s = torch.empty((8, 384, 160), dtype=torch.uint8)
+    padded_tp4_w2s = torch.empty((8, 2560, 12), dtype=torch.uint8)
+    ops_mod._op_expand_csf_scales(
+        dummy_csf, dummy_csf, stub_i32[:1], stub_i32, stub_i32, stub_i32,
+        stub_u8, stub_u8, padded_tp4_w1s, padded_tp4_w2s,
+        8, 2560, 160, 320, 4, "/tmp",
+    )
+    assert recorded_planes == [(320, 160), (2560, 10)]
+
+    # Passing a gated 2*inter buffer with ungated w1_rows=inter fails closed.
+    with pytest.raises(ValueError, match="does not match padded F8_128x4"):
+        ops_mod._op_expand_csf_scales(
+            dummy_csf, dummy_csf, stub_i32[:1], stub_i32, stub_i32, stub_i32,
+            stub_u8, stub_u8, torch.empty((8, 512, 32), dtype=torch.uint8),
+            torch.empty((8, 512, 16), dtype=torch.uint8),
+            8, 512, 256, 256, 4, "/tmp",
+        )
+
+
+def test_tiered_packer_w13_normalized_manifest_reuse_and_mixed_layer_rejection(tmp_path, monkeypatch):
+    from dataclasses import dataclass
+    import json
+
+    import hyperflare_recipes.components.tiered_moe.packer as packer_mod
+
+    @dataclass(frozen=True)
+    class _FakeGeom:
+        num_experts: int
+
+    @dataclass(frozen=True)
+    class _FakeImplPlan:
+        num_experts: int
+        activation: str = "swigluoai_uninterleave"
+        w13_layout: str = "w31"
+
+    @dataclass(frozen=True)
+    class _FakeOuterPlan:
+        geometry: _FakeGeom
+        _impl: _FakeImplPlan
+
+    @dataclass(frozen=True)
+    class _FakeImpl:
+        plan: _FakeImplPlan
+        a1_gscale: torch.Tensor
+        w1_fp4: torch.Tensor
+        w1_blockscale: torch.Tensor | None
+        w1_alphas: torch.Tensor
+        a2_gscale: torch.Tensor
+        w2_fp4: torch.Tensor
+        w2_blockscale: torch.Tensor | None
+        w2_alphas: torch.Tensor
+        representation: object = None
+        nvfp4_csf: object = None
+        a4_prefill_scales: bool = False
+        w13_normalized: bool = False
+
+    monkeypatch.setattr(packer_mod, "persistent_copy", lambda t: t.clone())
+    monkeypatch.setattr(packer_mod, "record_numeric_tensor", lambda _t: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    impl_plan = _FakeImplPlan(num_experts=2)
+    outer_plan = _FakeOuterPlan(geometry=_FakeGeom(num_experts=2), _impl=impl_plan)
+
+    def _make_csf_prepared(*, w13_normalized: bool, w1_fill: int, csf_fill: int):
+        w1_csf_storage = torch.full((2, 32), csf_fill, dtype=torch.uint8)
+        w2_csf_storage = torch.full((2, 16), csf_fill + 1, dtype=torch.uint8)
+        nvfp4_csf = SimpleNamespace(
+            first=SimpleNamespace(scales=SimpleNamespace(storage=w1_csf_storage)),
+            second=SimpleNamespace(scales=SimpleNamespace(storage=w2_csf_storage)),
+        )
+        impl = _FakeImpl(
+            plan=impl_plan,
+            a1_gscale=torch.ones(2),
+            w1_fp4=torch.full((2, 64, 32), w1_fill, dtype=torch.uint8),
+            w1_blockscale=None,
+            w1_alphas=torch.ones(2),
+            a2_gscale=torch.ones(2),
+            w2_fp4=torch.full((2, 64, 16), w1_fill + 1, dtype=torch.uint8),
+            w2_blockscale=None,
+            w2_alphas=torch.ones(2),
+            nvfp4_csf=nvfp4_csf,
+            w13_normalized=w13_normalized,
+        )
+        return SimpleNamespace(
+            plan=outer_plan,
+            _impl=impl,
+            num_experts=2,
+            hidden_size=64,
+            intermediate_size=32,
+        )
+
+    def _cfg(extents_dir) -> TieredMoeConfig:
+        return TieredMoeConfig(
+            num_layers=2,
+            num_experts=2,
+            hidden_size=64,
+            intermediate_size=32,
+            top_k=1,
+            extents_dir=extents_dir,
+            predictor_mode="none",
+            s_active_decode=2,
+            s_active_prefill=2,
+        )
+
+    # 1. Mixed-layer w13_normalized must be rejected in both ingest_layer and attach_resident_layer.
+    mixed_ingest = packer_mod.TieredExpertExtentPacker(_cfg(tmp_path / "mixed_ingest"))
+    mixed_ingest.ingest_layer(0, _make_csf_prepared(w13_normalized=False, w1_fill=0x11, csf_fill=1), device=torch.device("cpu"))
+    with pytest.raises(ValueError, match="layer 1.*w13_normalized"):
+        mixed_ingest.ingest_layer(1, _make_csf_prepared(w13_normalized=True, w1_fill=0x22, csf_fill=2), device=torch.device("cpu"))
+    mixed_ingest.close()
+
+    mixed_attach = packer_mod.TieredExpertExtentPacker(_cfg(tmp_path / "mixed_attach"))
+    mixed_attach.attach_resident_layer(0, _make_csf_prepared(w13_normalized=True, w1_fill=0x33, csf_fill=3))
+    with pytest.raises(ValueError, match="layer 1.*w13_normalized"):
+        mixed_attach.attach_resident_layer(1, _make_csf_prepared(w13_normalized=False, w1_fill=0x44, csf_fill=4))
+    mixed_attach.close()
+
+    # 2. Pack unnormalized slabs + resident CSF to disk and verify manifest + scale cache persistence.
+    extents_dir = tmp_path / "extents"
+    raw_packer = packer_mod.TieredExpertExtentPacker(_cfg(extents_dir))
+    for layer, (wf, cf) in enumerate(((0x11, 10), (0x12, 11))):
+        raw_packer.load_or_ingest(
+            layer,
+            lambda wf=wf, cf=cf: _make_csf_prepared(w13_normalized=False, w1_fill=wf, csf_fill=cf),
+            device=torch.device("cpu"),
+        )
+    _, raw_segs, raw_layout = raw_packer.finalize()
+    manifest_path = extents_dir / "extents_manifest.json"
+    scales_path = extents_dir / "layer_scales.pt"
+    assert json.loads(manifest_path.read_text())["w13_normalized"] is False
+    assert torch.load(scales_path, map_location="cpu", weights_only=True)["w13_normalized"] is False
+    assert raw_segs[0].read_bytes()[: raw_layout.b_w1] == bytes([0x11]) * raw_layout.b_w1
+
+    # 3. Flipping w13_normalized False -> True into the same dir must invalidate segments and cached scales.
+    norm_loads: list[int] = []
+    norm_packer = packer_mod.TieredExpertExtentPacker(_cfg(extents_dir))
+    norm_packer.load_or_ingest(
+        0,
+        lambda: norm_loads.append(0) or _make_csf_prepared(w13_normalized=True, w1_fill=0x31, csf_fill=30),
+        device=torch.device("cpu"),
+    )
+    assert norm_packer._reuse_existing is False
+    assert norm_packer.can_reuse_cached_scales(1) is False
+    norm_l1 = norm_packer.load_or_ingest(
+        1,
+        lambda: norm_loads.append(1) or _make_csf_prepared(w13_normalized=True, w1_fill=0x32, csf_fill=31),
+        device=torch.device("cpu"),
+    )
+    _, norm_segs, norm_layout = norm_packer.finalize()
+    assert norm_loads == [0, 1]
+    assert json.loads(manifest_path.read_text())["w13_normalized"] is True
+    assert torch.load(scales_path, map_location="cpu", weights_only=True)["w13_normalized"] is True
+    assert norm_segs[0].read_bytes()[: norm_layout.b_w1] == bytes([0x31]) * norm_layout.b_w1
+    assert torch.equal(norm_l1.w1_csf, torch.full((2, 32), 31, dtype=torch.uint8))
+
+    # 4. Subsequent w13_normalized=True run reuses both segments and cached CSF scales.
+    reuse_loads: list[int] = []
+    reuse_packer = packer_mod.TieredExpertExtentPacker(_cfg(extents_dir))
+    reuse_packer.load_or_ingest(
+        0,
+        lambda: reuse_loads.append(0) or _make_csf_prepared(w13_normalized=True, w1_fill=0x31, csf_fill=30),
+        device=torch.device("cpu"),
+    )
+    assert reuse_packer._reuse_existing is True
+    assert reuse_packer.can_reuse_cached_scales(1) is True
+    reuse_l1 = reuse_packer.load_or_ingest(
+        1,
+        lambda: reuse_loads.append(1) or _make_csf_prepared(w13_normalized=True, w1_fill=0x32, csf_fill=31),
+        device=torch.device("cpu"),
+    )
+    reuse_packer.finalize()
+    assert reuse_loads == [0]
+    assert torch.equal(reuse_l1.w1_csf, norm_l1.w1_csf)
+
+    # 5. Mismatched layer_scales.pt w13_normalized is rejected even if extents_manifest.json matches.
+    stale_scales = torch.load(scales_path, map_location="cpu", weights_only=True)
+    stale_scales["w13_normalized"] = False
+    torch.save(stale_scales, scales_path)
+    bad_scales_packer = packer_mod.TieredExpertExtentPacker(_cfg(extents_dir))
+    bad_scales_packer.load_or_ingest(
+        0,
+        lambda: _make_csf_prepared(w13_normalized=True, w1_fill=0x31, csf_fill=30),
+        device=torch.device("cpu"),
+    )
+    assert bad_scales_packer._reuse_existing is True
+    assert bad_scales_packer.can_reuse_cached_scales(1) is False
+    bad_scales_packer.close()
+
+    # 6. Flipping True -> False via attach_resident_layer rebuilds cleanly instead of failing byte verification.
+    attach_packer = packer_mod.TieredExpertExtentPacker(_cfg(extents_dir))
+    attach_packer.attach_resident_layer(0, _make_csf_prepared(w13_normalized=False, w1_fill=0x51, csf_fill=50))
+    assert attach_packer._reuse_existing is False
+    attach_packer.attach_resident_layer(1, _make_csf_prepared(w13_normalized=False, w1_fill=0x52, csf_fill=51))
+    _, rebuilt_segs, rebuilt_layout = attach_packer.finalize()
+    assert json.loads(manifest_path.read_text())["w13_normalized"] is False
+    assert rebuilt_segs[0].read_bytes()[: rebuilt_layout.b_w1] == bytes([0x51]) * rebuilt_layout.b_w1
+
+    # 7. Legacy manifest + scale cache without "w13_normalized" default to False:
+    #    w13_normalized=False reuses seamlessly, while w13_normalized=True rejects and rebuilds.
+    legacy_meta = json.loads(manifest_path.read_text())
+    legacy_meta.pop("w13_normalized", None)
+    manifest_path.write_text(json.dumps(legacy_meta))
+    legacy_scales = torch.load(scales_path, map_location="cpu", weights_only=True)
+    legacy_scales.pop("w13_normalized", None)
+    torch.save(legacy_scales, scales_path)
+
+    legacy_false = packer_mod.TieredExpertExtentPacker(_cfg(extents_dir))
+    legacy_false.load_or_ingest(
+        0,
+        lambda: _make_csf_prepared(w13_normalized=False, w1_fill=0x51, csf_fill=50),
+        device=torch.device("cpu"),
+    )
+    assert legacy_false._reuse_existing is True
+    assert legacy_false.can_reuse_cached_scales(1) is True
+    legacy_false.close()
+
+    legacy_true = packer_mod.TieredExpertExtentPacker(_cfg(extents_dir))
+    legacy_true.load_or_ingest(
+        0,
+        lambda: _make_csf_prepared(w13_normalized=True, w1_fill=0x61, csf_fill=60),
+        device=torch.device("cpu"),
+    )
+    assert legacy_true._reuse_existing is False
+    assert legacy_true.can_reuse_cached_scales(1) is False
+    legacy_true.close()
+
+
+def test_auto_predictor_mode_resolves_to_none_with_knapsack_for_multi_gpu(tmp_path, monkeypatch):
+    """Multi-GPU auto offload defaults to demand-only ('none') while preserving published knapsack placement."""
+    import huggingface_hub
+    from hyperflare_recipes.parameters import ParameterContext, TieredMoeOffloadParameters
+    from hyperflare_recipes.recipes.deepseek41.trellismx import TRELLISMX_PREDICTOR_MODEL_TAG
+
+    downloads: list[dict[str, object]] = []
+
+    def _fake_download(*, repo_id, filename, revision, cache_dir):
+        downloads.append({
+            "repo_id": repo_id,
+            "filename": filename,
+            "revision": revision,
+            "cache_dir": cache_dir,
+        })
+        out = Path(cache_dir) / filename.replace("/", "_")
+        out.write_bytes(b"ok")
+        return str(out)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _fake_download)
+
+    # Recipes opting into multi-GPU demand-only (e.g. deepseek41) resolve TP=1 -> learned, TP>=2 -> none.
+    params = TieredMoeOffloadParameters(
+        enabled=True,
+        default_predictor_model=TRELLISMX_PREDICTOR_MODEL_TAG,
+        default_multi_gpu_predictor="none",
+    )
+    assert params.resolved_predictor_mode() == "learned"
+    assert params.resolved_predictor_mode(world_size=1) == "learned"
+    assert params.resolved_predictor_mode(world_size=2) == "none"
+    assert params.resolved_predictor_mode(world_size=4) == "none"
+    assert params.status_parts(ParameterContext(world_size=1, gpus=())) == ["tiered MoE offload (learned)"]
+    assert params.status_parts(ParameterContext(world_size=2, gpus=())) == ["tiered MoE offload (none)"]
+
+    # Recipes without default_multi_gpu_predictor (e.g. glm53, qwen38) preserve learned on TP>=2.
+    default_params = TieredMoeOffloadParameters(
+        enabled=True, default_predictor_model=TRELLISMX_PREDICTOR_MODEL_TAG,
+    )
+    assert default_params.resolved_predictor_mode(world_size=1) == "learned"
+    assert default_params.resolved_predictor_mode(world_size=2) == "learned"
+    assert default_params.status_parts(ParameterContext(world_size=2, gpus=())) == ["tiered MoE offload (learned)"]
+
+    # Explicit overrides always win regardless of world_size.
+    explicit_learned = TieredMoeOffloadParameters(
+        enabled=True,
+        predictor_mode="learned",
+        default_predictor_model=TRELLISMX_PREDICTOR_MODEL_TAG,
+        default_multi_gpu_predictor="none",
+    )
+    assert explicit_learned.resolved_predictor_mode(world_size=2) == "learned"
+    explicit_direct = TieredMoeOffloadParameters(
+        enabled=True,
+        predictor_mode="direct",
+        default_predictor_model=TRELLISMX_PREDICTOR_MODEL_TAG,
+        default_multi_gpu_predictor="none",
+    )
+    assert explicit_direct.resolved_predictor_mode(world_size=2) == "direct"
+
+    # Multi-GPU resolve_parameters resolves mode='none' AND fetches the pinned checkpoint for knapsack placement.
+    tmx_rev = DEFAULT_PREDICTOR_REVISIONS[TRELLISMX_PREDICTOR_MODEL_TAG]
+    resolved_tp2 = TieredMoeAttachment.resolve_parameters(
+        params,
+        model_tag=TRELLISMX_PREDICTOR_MODEL_TAG,
+        hub_cache=tmp_path,
+        world_size=2,
+    )
+    assert resolved_tp2.predictor_mode == "none"
+    assert resolved_tp2.predictor_weights == str(tmp_path / f"{TRELLISMX_PREDICTOR_MODEL_TAG}_model.safetensors")
+    assert downloads == [{
+        "repo_id": DEFAULT_PREDICTOR_REPOSITORY,
+        "filename": f"{TRELLISMX_PREDICTOR_MODEL_TAG}/model.safetensors",
+        "revision": tmx_rev,
+        "cache_dir": str(tmp_path),
+    }]
+
+    # identity_fields_for at world_size=2 reflects mode='none' + pinned knapsack weights ID.
+    id_tp2 = TieredMoeAttachment.identity_fields_for(
+        params, model_tag=TRELLISMX_PREDICTOR_MODEL_TAG, world_size=2,
+    )
+    assert id_tp2 == {
+        "tiered_moe_offload": "none",
+        "tiered_moe_weights": f"{DEFAULT_PREDICTOR_REPOSITORY}@{tmx_rev}:{TRELLISMX_PREDICTOR_MODEL_TAG}/model.safetensors",
+    }
+
+    # Explicit predictor_mode='none' without weights still performs zero network access.
+    downloads.clear()
+    explicit_none = TieredMoeOffloadParameters(
+        enabled=True, predictor_mode="none", default_predictor_model=TRELLISMX_PREDICTOR_MODEL_TAG,
+    )
+    resolved_none = TieredMoeAttachment.resolve_parameters(
+        explicit_none,
+        model_tag=TRELLISMX_PREDICTOR_MODEL_TAG,
+        hub_cache=tmp_path,
+        world_size=2,
+    )
+    assert resolved_none.predictor_mode == "none"
+    assert resolved_none.predictor_weights is None
+    assert downloads == []
+
+    # Invalid default_multi_gpu_predictor fails fast at parameter construction.
+    with pytest.raises(ValueError, match="default_multi_gpu_predictor"):
+        TieredMoeOffloadParameters(enabled=True, default_multi_gpu_predictor="invalid")
+
+
+def test_trellis_p8_demand_only_single_pass_decode_tokens_and_capped_unpack_scratch(tmp_path, monkeypatch):
+    """Demand-only TrellisMX P8 runs single-pass decode up to s_active_decode // top_k and caps unpack scratch to 16."""
+    import hyperflare_recipes.components.tiered_moe.experts as experts_mod
+    import hyperflare_recipes.components.tiered_moe.runtime as runtime_mod
+    from hyperflare_recipes.components.tiered_moe.packer import OffloadedTrellisLayer
+
+    assert runtime_mod.TRELLIS_UNPACK_SCRATCH_SLOTS == 16
+
+    monkeypatch.setattr(experts_mod, "PreparedRoutedExperts", lambda *a, **kw: SimpleNamespace(plan="stub_plan"))
+
+    E, H, inter, top_k = 384, 64, 32, 6
+    p8_rt = SimpleNamespace(
+        w13_expert_base_upload=torch.zeros((2 * E,), dtype=torch.int64),
+        w2_expert_base=torch.zeros((E,), dtype=torch.int64),
+    )
+    z = torch.zeros((1,), dtype=torch.uint8)
+    lay = OffloadedTrellisLayer(
+        w13_sfb=z, w2_sfb=z, scale_component_packed=z,
+        ones=torch.ones((1,), dtype=torch.float32),
+        expert_rate=torch.zeros((E,), dtype=torch.int32),
+        sentinel=z, zero_lut=z, zero_rotation=z,
+        num_experts=E, hidden_size=H, intermediate_size=inter,
+        global_intermediate_size=inter, top_k=top_k, swiglu_limit=7.0, layer=0,
+    )
+    lay.bind_p8_runtime(p8_rt, {})
+
+    def _build(predictor_mode: str, tokens: int) -> PreparedTieredRoutedExperts:
+        cfg = TieredMoeConfig(
+            num_layers=1,
+            num_experts=E,
+            hidden_size=H,
+            intermediate_size=inter,
+            top_k=top_k,
+            extents_dir=tmp_path / "extents",
+            predictor_mode=predictor_mode,
+            predictor_weights_path=tmp_path / "pred.safetensors" if predictor_mode == "learned" else None,
+            s_active_decode=128,
+            s_active_prefill=128,
+            max_decode_tokens=8,
+        )
+        rt = SimpleNamespace(
+            stream_handle=0,
+            is_trellis_p8=True,
+            layout=SimpleNamespace(atoms_per_expert=3, atom_bytes=0, sfb_aligned_bytes=0, i_atom=0, n64_repack=False),
+            config=cfg,
+            layer_scales=(lay,),
+            horizons_for_layer=lambda _l: (-1, -1),
+            router_weights=(),
+            router_biases=(),
+            layer_pred_weights={},
+            layer_pred_meta={},
+            shadow_shared_weights=[],
+            layer_inv_h_scale={},
+            trellis_layer_experts=(object(),),
+        )
+        src = torch.zeros((tokens, H), dtype=torch.bfloat16)
+        ids = torch.zeros((tokens, top_k), dtype=torch.int32)
+        wts = torch.full((tokens, top_k), 1.0 / top_k, dtype=torch.float32)
+        out = torch.zeros((tokens, H), dtype=torch.bfloat16)
+        return PreparedTieredRoutedExperts(src, rt, 0, ids, wts, out, session=None, name="l0.experts")
+
+    # Demand-only TrellisMX P8 handles up to 128 // 6 = 21 tokens in a single pass.
+    assert _build("none", 16).is_tiled_prefill is False
+    assert _build("none", 21).is_tiled_prefill is False
+    assert _build("none", 22).is_tiled_prefill is True
+
+    # Learned predictor preserves max_decode_tokens=8 bound because predictor scratch is MAX_T=8.
+    assert _build("learned", 8).is_tiled_prefill is False
+    assert _build("learned", 9).is_tiled_prefill is True
+
+
+def test_qwen38_identity_handles_devices_none_with_offload_enabled(tmp_path):
+    """qwen38._identity uses world_size rather than len(config.devices) when devices is None."""
+    from hyperflare_recipes.recipes.qwen38.bootstrap import PreparationConfig as Qwen38PrepConfig, _identity
+    from hyperflare_recipes.recipes.qwen38.recipe import Qwen38Parameters
+
+    manifest = SimpleNamespace(
+        headers_sha256="h0",
+        metadata_sha256={"config.json": "c0"},
+    )
+    cfg = Qwen38PrepConfig(
+        devices=None,
+        parameters=Qwen38Parameters(
+            tiered_moe_offload=TieredMoeOffloadParameters(enabled=True, default_predictor_model="qwen38"),
+        ),
+    )
+    digest_tp1 = _identity(manifest, 1, config=cfg)
+    digest_tp2 = _identity(manifest, 2, config=cfg)
+    assert isinstance(digest_tp1, str) and len(digest_tp1) == 64
+    assert digest_tp1 != digest_tp2
+
+
+def test_unified_offload_isolates_resident_max_concurrency_and_supports_offload_max_concurrency(tmp_path):
+    """Unified offload strips resident concurrency/speculation caps and honors --offload-max-concurrency."""
+    from dataclasses import replace
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext, flags_from_extra_args
+    from hyperflare_recipes.recipes.qwen38.recipe import QWEN4_35B_RECIPE
+
+    sm120 = (SimpleNamespace(capability=(12, 0)),)
+    explicit_res = frozenset({
+        "--max-concurrency",
+        "--speculative-token-capacity",
+        "--speculative-graph-budget",
+        "--enable-offload",
+    })
+    base_spec = replace(
+        QWEN4_35B_RECIPE.parameters.speculation,
+        method="dflash2",
+        draft_tokens=7,
+        token_capacity=128,
+        graph_budget=64,
+    )
+    root = replace(
+        QWEN4_35B_RECIPE.parameters,
+        max_concurrency=64,
+        speculation=base_spec,
+        tiered_moe_offload=replace(
+            QWEN4_35B_RECIPE.parameters.tiered_moe_offload,
+            enabled=True,
+            offload_only=False,
+        ),
+    )
+    ctx_tp2 = ParameterContext(
+        recipe=QWEN4_35B_RECIPE,
+        root=root,
+        defaults=QWEN4_35B_RECIPE.parameters,
+        gpus=sm120,
+        world_size=2,
+        tp_sizes=(1, 2),
+        explicit_flags=explicit_res,
+        command="export",
+    )
+    entries = root.unified_export_entries(ctx_tp2, kernel_cache=tmp_path / "k")
+    assert entries is not None and [e.label for e in entries] == ["resident", "offload"]
+    res_entry, off_entry = entries
+
+    # Resident retains explicit concurrency=64 and speculation caps.
+    assert res_entry.parameters.max_concurrency == 64
+    assert res_entry.parameters.speculation.token_capacity == 128
+    assert res_entry.parameters.speculation.graph_budget == 64
+    assert "--offload-max-concurrency" in res_entry.strip_flags
+    assert "--max-concurrency" not in res_entry.strip_flags
+
+    # Offload strips resident concurrency/speculation flags and clamps to default 4 / 8 / None.
+    assert "--max-concurrency" in off_entry.strip_flags
+    assert "--speculative-token-capacity" in off_entry.strip_flags
+    assert "--speculative-graph-budget" in off_entry.strip_flags
+    assert off_entry.parameters.max_concurrency == 4
+    assert off_entry.parameters.speculation.token_capacity == 8
+    assert off_entry.parameters.speculation.graph_budget is None
+    assert "--max-concurrency" not in off_entry.extra_args
+
+    # Per-TP --offload-max-concurrency 1:4,2:8 resolves 4 for TP1-pool and 8 for TP2-pool.
+    root_sched = replace(
+        root,
+        tiered_moe_offload=replace(root.tiered_moe_offload, offload_max_concurrency="1:4,2:8"),
+    )
+    for tp, expected_off_mc in ((1, 4), (2, 8)):
+        tp_ctx = replace(ctx_tp2, root=root_sched, world_size=tp, explicit_flags=explicit_res | {"--offload-max-concurrency"})
+        root_sched.tiered_moe_offload.validate(tp_ctx)
+        res_e, off_e = root_sched.unified_export_entries(tp_ctx, kernel_cache=tmp_path / "k")
+        assert res_e.parameters.max_concurrency == 64
+        assert off_e.parameters.max_concurrency == expected_off_mc
+        assert off_e.parameters.tiered_moe_offload.offload_max_concurrency is None
+        assert off_e.extra_args[-2:] == ("--max-concurrency", str(expected_off_mc))
+        if expected_off_mc <= 4:
+            assert off_e.parameters.speculation.packed_verification is False
+            assert off_e.parameters.speculation.graph_budget is None
+        else:
+            assert off_e.parameters.speculation.packed_verification is True
+            assert off_e.parameters.speculation.graph_budget == off_e.parameters.speculation.effective_graph_budget(expected_off_mc)
+            assert off_e.parameters.speculation.graph_budget != 64
+        # Validating resolved child parameters with derived explicit_flags succeeds cleanly.
+        child_explicit = (tp_ctx.explicit_flags - frozenset(off_e.strip_flags)) | flags_from_extra_args(off_e.extra_args)
+        off_e.parameters.tiered_moe_offload.validate(
+            replace(tp_ctx, root=off_e.parameters, explicit_flags=child_explicit)
+        )
+
+    # Parent CLI values below offload defaults do not leak into stripped offload child plans.
+    low_parent = replace(
+        root,
+        max_concurrency=2,
+        speculation=replace(base_spec, token_capacity=6),
+        tiered_moe_offload=replace(root.tiered_moe_offload, offload_max_concurrency="2:8"),
+    )
+    tp1_low_ctx = replace(ctx_tp2, root=low_parent, world_size=1, explicit_flags=explicit_res | {"--offload-max-concurrency"})
+    res_low, off_low = low_parent.unified_export_entries(tp1_low_ctx, kernel_cache=tmp_path / "k")
+    assert res_low.parameters.max_concurrency == 2
+    assert off_low.parameters.max_concurrency == 4
+    assert off_low.parameters.speculation.token_capacity == 8
+    assert "--max-concurrency" not in off_low.extra_args
+
+    tp2_low_ctx = replace(ctx_tp2, root=low_parent, world_size=2, explicit_flags=explicit_res | {"--offload-max-concurrency"})
+    _, off_tp2 = low_parent.unified_export_entries(tp2_low_ctx, kernel_cache=tmp_path / "k")
+    assert off_tp2.parameters.max_concurrency == 8
+    assert off_tp2.extra_args[-2:] == ("--max-concurrency", "8")
+
+    # End-to-end CLI resolution rejects conflicting --max-concurrency + --offload-max-concurrency on --offload-only,
+    # accepts non-conflicting --offload-only --offload-max-concurrency, and rejects per-TP schedules on non-export.
+    from ignition.cli import parse_args, preparation
+    from hyperflare_recipes.recipes import recipes as all_recipes, resolve as resolve_model
+
+    model = resolve_model("qwen3.8-flash")
+    conflict_args = parse_args(
+        ["export", "qwen3.8-flash", "--enable-offload", "--offload-only",
+         "--max-concurrency", "16", "--offload-max-concurrency", "8"],
+        recipes=all_recipes(),
+    )
+    with pytest.raises(UsageError, match="cannot accompany explicit --max-concurrency"):
+        preparation.resolve_parameters(model, conflict_args, None)
+
+    direct_offload_args = parse_args(
+        ["export", "qwen3.8-flash", "--enable-offload", "--offload-only", "--offload-max-concurrency", "8"],
+        recipes=all_recipes(),
+    )
+    direct_resolved = preparation.resolve_parameters(model, direct_offload_args, None)
+    assert direct_resolved.max_concurrency == 8
+    assert direct_resolved.tiered_moe_offload.offload_max_concurrency == "8"
+
+    bench_sched_args = parse_args(
+        ["bench", "qwen3.8-flash", "--enable-offload", "--offload-max-concurrency", "1:4"],
+        recipes=all_recipes(),
+    )
+    with pytest.raises(UsageError, match="ignition export with --tp only"):
+        preparation.resolve_parameters(model, bench_sched_args, None)
+
+    offload_only_sched_args = parse_args(
+        ["export", "qwen3.8-flash", "--tp", "1,2", "--enable-offload", "--offload-only",
+         "--offload-max-concurrency", "1:4,2:8"],
+        recipes=all_recipes(),
+    )
+    with pytest.raises(UsageError, match="use --max-concurrency TP:N,... with --offload-only"):
+        preparation.resolve_parameters(
+            model, offload_only_sched_args, None, tp_sizes=(1, 2), world_size=1, command="export",
+        )
+
+    offload_only_mc_sched_args = parse_args(
+        ["export", "qwen3.8-flash", "--tp", "1,2", "--enable-offload", "--offload-only",
+         "--max-concurrency", "1:4,2:8"],
+        recipes=all_recipes(),
+    )
+    for tp, expected_mc in ((1, 4), (2, 8)):
+        resolved_tp = preparation.resolve_parameters(
+            model, offload_only_mc_sched_args, None, tp_sizes=(1, 2), world_size=tp, command="export",
+        )
+        assert resolved_tp.max_concurrency == expected_mc
+
+    # Validation rejections.
+    disabled = replace(root.tiered_moe_offload, enabled=False, offload_max_concurrency="4")
+    with pytest.raises(UsageError, match="requires --enable-offload"):
+        disabled.validate(ctx_tp2)
+    bad_tp = replace(root.tiered_moe_offload, offload_max_concurrency="4:8")
+    with pytest.raises(UsageError, match="outside --tp"):
+        bad_tp.validate(ctx_tp2)
+    conflict = replace(root.tiered_moe_offload, offload_only=True, offload_max_concurrency="8")
+    with pytest.raises(UsageError, match="cannot accompany explicit --max-concurrency"):
+        conflict.validate(ctx_tp2)
+
+    # Explicit --image-concurrency exceeding resolved offload concurrency clamps consistently
+    # in both parent planning and rewritten child argv, while --offload-only rejects mismatches.
+    from ignition.cli import export_option_arities
+    from ignition.cli.serve import _rewrite_export_argv
+    from ignition.parameters import explicit_flags_from_args
+
+    img_raw = [
+        "export",
+        "qwen3.8-flash",
+        "--enable-offload",
+        "--max-concurrency",
+        "32",
+        "--image-concurrency",
+        "4",
+        "--offload-max-concurrency",
+        "2",
+    ]
+    img_args = parse_args(img_raw, recipes=all_recipes())
+    img_resolved = preparation.resolve_parameters(model, img_args, None, world_size=1, command="export")
+    img_ctx = ParameterContext(
+        recipe=model.recipe,
+        checkpoint=model.checkpoint,
+        root=img_resolved,
+        defaults=model.recipe.parameters,
+        gpus=sm120,
+        world_size=1,
+        explicit_flags=explicit_flags_from_args(img_args),
+        command="export",
+    )
+    img_res, img_off = img_resolved.unified_export_entries(img_ctx, kernel_cache=tmp_path / "k")
+    assert img_res.parameters.max_concurrency == 32
+    assert img_res.parameters.vision.image_concurrency == 4
+    assert img_off.parameters.max_concurrency == 2
+    assert img_off.parameters.vision.image_concurrency == 2
+    assert "--image-concurrency" in img_off.strip_flags
+    assert "--image-concurrency" in img_off.extra_args
+    assert img_off.extra_args[-2:] == ("--max-concurrency", "2")
+    arities = {**export_option_arities(), **getattr(img_args, "_option_arities", {})}
+    img_child_argv = _rewrite_export_argv(
+        img_raw,
+        arities=arities,
+        strip_flags=img_off.strip_flags,
+        extra_args=img_off.extra_args,
+        destination=tmp_path / "img-offload",
+    )
+    img_child_args = parse_args(img_child_argv, recipes=all_recipes())
+    img_child_resolved = preparation.resolve_parameters(
+        model, img_child_args, None, world_size=1, command="export",
+    )
+    assert img_child_resolved.max_concurrency == img_off.parameters.max_concurrency == 2
+    assert img_child_resolved.vision.image_concurrency == img_off.parameters.vision.image_concurrency == 2
+
+    # Implicit offload clamp without --offload-max-concurrency also keeps parent/child image_concurrency in sync.
+    imp_img_raw = [
+        "export",
+        "qwen3.8-flash",
+        "--enable-offload",
+        "--max-concurrency",
+        "32",
+        "--image-concurrency",
+        "8",
+    ]
+    imp_img_args = parse_args(imp_img_raw, recipes=all_recipes())
+    imp_img_resolved = preparation.resolve_parameters(model, imp_img_args, None, world_size=1, command="export")
+    imp_img_ctx = replace(img_ctx, root=imp_img_resolved, explicit_flags=explicit_flags_from_args(imp_img_args))
+    imp_res, imp_off = imp_img_resolved.unified_export_entries(imp_img_ctx, kernel_cache=tmp_path / "k")
+    assert imp_res.parameters.vision.image_concurrency == 8
+    assert imp_off.parameters.max_concurrency == 4
+    assert imp_off.parameters.vision.image_concurrency == 4
+    assert "--image-concurrency" in imp_off.strip_flags
+    imp_child_argv = _rewrite_export_argv(
+        imp_img_raw,
+        arities=arities,
+        strip_flags=imp_off.strip_flags,
+        extra_args=imp_off.extra_args,
+        destination=tmp_path / "img-offload-implicit",
+    )
+    imp_child_resolved = preparation.resolve_parameters(
+        model, parse_args(imp_child_argv, recipes=all_recipes()), None, world_size=1, command="export",
+    )
+    assert imp_child_resolved.max_concurrency == 4
+    assert imp_child_resolved.vision.image_concurrency == 4
+
+    # Per-TP --offload-max-concurrency 1:2,2:8 clamps --image-concurrency 4 only at TP1.
+    tp_img_raw = [
+        "export",
+        "qwen3.8-flash",
+        "--tp",
+        "1,2",
+        "--enable-offload",
+        "--max-concurrency",
+        "1:32,2:64",
+        "--image-concurrency",
+        "4",
+        "--offload-max-concurrency",
+        "1:2,2:8",
+    ]
+    tp_img_args = parse_args(tp_img_raw, recipes=all_recipes())
+    tp_img_arities = {**export_option_arities(), **getattr(tp_img_args, "_option_arities", {})}
+    for tp, expected_off_mc, expected_off_img in ((1, 2, 2), (2, 8, 4)):
+        tp_resolved = preparation.resolve_parameters(
+            model, tp_img_args, None, tp_sizes=(1, 2), world_size=tp, command="export",
+        )
+        tp_ctx_i = ParameterContext(
+            recipe=model.recipe,
+            checkpoint=model.checkpoint,
+            root=tp_resolved,
+            defaults=model.recipe.parameters,
+            gpus=sm120 * tp,
+            world_size=tp,
+            tp_sizes=(1, 2),
+            explicit_flags=explicit_flags_from_args(tp_img_args),
+            command="export",
+        )
+        _, tp_off = tp_resolved.unified_export_entries(tp_ctx_i, kernel_cache=tmp_path / "k")
+        assert tp_off.parameters.max_concurrency == expected_off_mc
+        assert tp_off.parameters.vision.image_concurrency == expected_off_img
+        if expected_off_img < 4:
+            assert "--image-concurrency" in tp_off.strip_flags
+        else:
+            assert "--image-concurrency" not in tp_off.strip_flags
+        tp_child_argv = _rewrite_export_argv(
+            tp_img_raw,
+            arities=tp_img_arities,
+            strip_flags=tuple(set(tp_off.strip_flags) | {"--tp"}),
+            extra_args=tp_off.extra_args,
+            destination=tmp_path / f"img-offload-tp{tp}",
+        )
+        tp_child_args = parse_args(tp_child_argv, recipes=all_recipes())
+        tp_child_resolved = preparation.resolve_parameters(
+            model, tp_child_args, None, world_size=tp, command="export",
+        )
+        assert tp_child_resolved.max_concurrency == expected_off_mc
+        assert tp_child_resolved.vision.image_concurrency == expected_off_img
+
+    # Standalone --offload-only with explicit --offload-max-concurrency < --image-concurrency rejects.
+    bad_offload_img_args = parse_args(
+        [
+            "export",
+            "qwen3.8-flash",
+            "--enable-offload",
+            "--offload-only",
+            "--offload-max-concurrency",
+            "2",
+            "--image-concurrency",
+            "4",
+        ],
+        recipes=all_recipes(),
+    )
+    with pytest.raises(UsageError, match="--image-concurrency"):
+        preparation.resolve_parameters(model, bad_offload_img_args, None, world_size=1, command="export")
+
+    # reproduction_args() preserves --offload-max-concurrency on unified exports and omits it
+    # on --offload-only and non-export commands so replay never collides with --max-concurrency.
+    uni_repro_args = parse_args(
+        [
+            "export",
+            "qwen3.8-flash",
+            "--enable-offload",
+            "--max-concurrency",
+            "32",
+            "--offload-max-concurrency",
+            "8",
+        ],
+        recipes=all_recipes(),
+    )
+    uni_resolved = preparation.resolve_parameters(model, uni_repro_args, None, world_size=1, command="export")
+    assert uni_resolved.to_dict()["offload_max_concurrency"] == "8"
+    uni_ctx = ParameterContext(
+        recipe=model.recipe,
+        checkpoint=model.checkpoint,
+        root=uni_resolved,
+        defaults=model.recipe.parameters,
+        world_size=1,
+        command="export",
+    )
+    uni_repro = uni_resolved.reproduction_args(uni_ctx)
+    assert "--offload-max-concurrency" in uni_repro
+    assert uni_repro[uni_repro.index("--offload-max-concurrency") + 1] == "8"
+    replay_uni = preparation.resolve_parameters(
+        model, parse_args(["export", "qwen3.8-flash", *uni_repro], recipes=all_recipes()),
+        None, world_size=1, command="export",
+    )
+    replay_res, replay_off = replay_uni.unified_export_entries(
+        replace(uni_ctx, root=replay_uni, explicit_flags=frozenset({"--max-concurrency", "--enable-offload", "--offload-max-concurrency"})),
+        kernel_cache=tmp_path / "k",
+    )
+    assert replay_res.parameters.max_concurrency == 32
+    assert replay_off.parameters.max_concurrency == 8
+
+    for direct_mc in ("8", "32"):
+        off_only_args = parse_args(
+            ["export", "qwen3.8-flash", "--enable-offload", "--offload-only", "--offload-max-concurrency", direct_mc],
+            recipes=all_recipes(),
+        )
+        off_only_resolved = preparation.resolve_parameters(
+            model, off_only_args, None, world_size=1, command="export",
+        )
+        off_only_repro = off_only_resolved.reproduction_args(
+            ParameterContext(
+                recipe=model.recipe,
+                checkpoint=model.checkpoint,
+                root=off_only_resolved,
+                defaults=model.recipe.parameters,
+                world_size=1,
+            )
+        )
+        assert "--offload-max-concurrency" not in off_only_repro
+        assert ["--max-concurrency", direct_mc] == off_only_repro[
+            off_only_repro.index("--max-concurrency") : off_only_repro.index("--max-concurrency") + 2
+        ]
+        replayed_off_only = preparation.resolve_parameters(
+            model,
+            parse_args(["export", "qwen3.8-flash", *off_only_repro], recipes=all_recipes()),
+            None,
+            world_size=1,
+            command="export",
+        )
+        assert replayed_off_only.max_concurrency == int(direct_mc)
+
+    bench_off_args = parse_args(
+        ["bench", "qwen3.8-flash", "--enable-offload", "--offload-max-concurrency", "8"],
+        recipes=all_recipes(),
+    )
+    bench_resolved = preparation.resolve_parameters(model, bench_off_args, None, world_size=1, command="bench")
+    bench_repro = bench_resolved.reproduction_args(
+        ParameterContext(
+            recipe=model.recipe,
+            checkpoint=model.checkpoint,
+            root=bench_resolved,
+            defaults=model.recipe.parameters,
+            world_size=1,
+            command="bench",
+        )
+    )
+    assert "--offload-max-concurrency" not in bench_repro
+    replayed_bench = preparation.resolve_parameters(
+        model,
+        parse_args(["bench", "qwen3.8-flash", *bench_repro], recipes=all_recipes()),
+        None,
+        world_size=1,
+        command="bench",
+    )
+    assert replayed_bench.max_concurrency == 8
+
+
+def test_resident_csf_destination_metadata_and_direct_pool_guard(monkeypatch):
+    """Resident CSF destination=1 disables direct-pool NVFP4, emits manifest metadata, and rejects invalid destinations."""
+    from dataclasses import replace
+    from hyperflare_recipes.components.tiered_moe.ops import (
+        _op_expand_csf_scales,
+        precompile_staged_csf_scales,
+    )
+    from hyperflare_recipes.components.tiered_moe.packer import ExpertSlabLayout
+    from hyperflare_recipes.components.tiered_moe.runtime import (
+        TieredMoeAttachment,
+        direct_pool_nvfp4_slab_compatible,
+    )
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
+    base_layout = ExpertSlabLayout(
+        w1_shape=(1024, 1024),
+        w2_shape=(2048, 256),
+        w1s_shape=(1024, 128),
+        w2s_shape=(2048, 32),
+        w1_dtype=torch.uint8,
+        w2_dtype=torch.uint8,
+        w1s_dtype=torch.float8_e4m3fn,
+        w2s_dtype=torch.float8_e4m3fn,
+        b_w1=1024 * 1024,
+        b_w2=2048 * 256,
+        b_w1s=0,
+        b_w2s=0,
+        slab_bytes=((1024 * 1024 + 2048 * 256 + 4095) // 4096) * 4096,
+        template_impl_type=object,
+        template_impl_plan=SimpleNamespace(quant_modes=("nvfp4",), activation="silu", w13_layout="w13"),
+        template_outer_plan=SimpleNamespace(),
+        csf_resident_scales=True,
+        csf_destination=0,
+    )
+    assert direct_pool_nvfp4_slab_compatible(
+        base_layout, hidden=2048, inter=512, device=torch.device("cuda:0"), csf_resident=True
+    ) is True
+    assert direct_pool_nvfp4_slab_compatible(
+        replace(base_layout, csf_destination=1),
+        hidden=2048, inter=512, device=torch.device("cuda:0"), csf_resident=True,
+    ) is False
+
+    from hyperflare_recipes.parameters import TieredMoeOffloadParameters
+
+    offload_params = TieredMoeOffloadParameters(enabled=True, predictor_mode="none")
+    att_d0 = TieredMoeAttachment(
+        offload_params,
+        packer=SimpleNamespace(layout=base_layout, uses_canonical_atoms=False, trellis_layout=None),
+    )
+    fields_d0 = att_d0.identity_fields()
+    assert fields_d0["tiered_moe_csf_resident"] == "1"
+    assert "tiered_moe_csf_destination" not in fields_d0
+
+    att_d1 = TieredMoeAttachment(
+        offload_params,
+        packer=SimpleNamespace(layout=replace(base_layout, csf_destination=1), uses_canonical_atoms=False, trellis_layout=None),
+    )
+    fields_d1 = att_d1.identity_fields()
+    assert fields_d1["tiered_moe_csf_resident"] == "1"
+    assert fields_d1["tiered_moe_csf_destination"] == "1"
+
+    empty_u8 = torch.empty((1,), dtype=torch.uint8)
+    empty_i32 = torch.empty((1,), dtype=torch.int32)
+    with pytest.raises(ValueError, match="unsupported resident CSF destination"):
+        _op_expand_csf_scales(
+            empty_u8, empty_u8, empty_i32, empty_i32, empty_i32, empty_i32,
+            empty_u8, empty_u8, empty_u8, empty_u8,
+            1, 256, 128, 256, 1, "/tmp", 2,
+        )
+    with pytest.raises(ValueError, match="unsupported resident CSF destination"):
+        precompile_staged_csf_scales(
+            empty_u8, empty_u8, hidden=256, inter=128, num_experts=1, csf_destination=2,
+        )
+
+    from hyperflare_recipes.components.tiered_moe.packer import TieredExpertExtentPacker, TieredMoeConfig
+
+    cfg_unaligned = TieredMoeConfig(
+        num_layers=1, num_experts=4, hidden_size=2560, intermediate_size=160, top_k=2,
+        extents_dir=Path("/tmp/csf-fallback-meta-unused"), predictor_mode="none",
+    )
+    packer = TieredExpertExtentPacker(cfg_unaligned)
+    stub_impl = SimpleNamespace(plan=SimpleNamespace(activation="silu"))
+    assert packer._scale_layout_metadata(stub_impl, None, None, csf_resident=True, csf_destination=0) == (
+        (384, 160), (2560, 12), torch.float8_e4m3fn, torch.float8_e4m3fn,
+    )
+    assert packer._scale_layout_metadata(stub_impl, None, None, csf_resident=True, csf_destination=1) == (
+        (160, 320), (10, 2560), torch.float8_e4m3fn, torch.float8_e4m3fn,
+    )
+
+    # Resident CSF layers with a repacked representation and missing blockscale tensors raise ValueError (not AttributeError).
+    from b12x.moe import fused_moe
+
+    dummy_t = torch.empty((4, 16), dtype=torch.uint8)
+    bad_rep_impl = SimpleNamespace(
+        nvfp4_csf=SimpleNamespace(
+            first=SimpleNamespace(scales=SimpleNamespace(destination=1)),
+            second=SimpleNamespace(scales=SimpleNamespace(destination=1)),
+        ),
+        representation=SimpleNamespace(
+            value=SimpleNamespace(w13=dummy_t, w2=dummy_t, w13_scale=dummy_t, w2_scale=dummy_t),
+        ),
+        w1_fp4=dummy_t,
+        w2_fp4=dummy_t,
+        w1_blockscale=None,
+        w2_blockscale=None,
+        plan=SimpleNamespace(quant_modes=("nvfp4",), activation="silu"),
+    )
+    bad_prepared = object.__new__(fused_moe.PreparedExperts)
+    object.__setattr__(bad_prepared, "_impl", bad_rep_impl)
+    with pytest.raises(ValueError, match="repacked expert representation must alias"):
+        packer.ingest_layer(0, bad_prepared, device=torch.device("cpu"))
+

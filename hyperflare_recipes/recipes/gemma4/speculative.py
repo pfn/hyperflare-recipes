@@ -4,6 +4,8 @@
 
 """Gemma 4 Assistant frozen-KV multi-token proposals and stochastic verification."""
 
+from dataclasses import replace
+
 import torch
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce, prepare_sampling_broadcast
@@ -144,6 +146,7 @@ class PreparedAssistant:
                     cache_metadata=self.cache_metadata,
                     unit_scale=unit_scale,
                     k_descale=descale,
+                    frozen_kv=True,
                 )
             )
 
@@ -204,6 +207,8 @@ class PreparedAssistant:
         safe_pages = torch.where(active[:, None], pages, -1)
         m = Metadata.pack(starts, lengths, states, safe_pages, tokens[:, None], live_rows,
                           token_capacity=self.batch, sample_count=self.batch)
+        # PreparedAssistant frozen-KV reads the ring with starts=before while positions stay before-1.
+        sliding_m = replace(m, starts=before)
         cache_metadata = cache_bindings(m)
         pos = torch.where(m.positions >= 0, m.positions + 1 + step_index, 0).float()[:, None]
         s_freq = pos * self.sliding_inv_freq[None, :]
@@ -216,7 +221,8 @@ class PreparedAssistant:
         hidden = self.pre_projection(torch.cat((token_embed, prev_hidden[m.requests]), dim=-1))
         for layer in self.layers:
             cos, sin = (sliding_cos, sliding_sin) if layer.is_sliding else (full_cos, full_sin)
-            hidden = layer(hidden, cos, sin, metadata=m, cache_metadata=cache_metadata)
+            layer_meta = sliding_m if layer.is_sliding else m
+            hidden = layer(hidden, cos, sin, metadata=layer_meta, cache_metadata=cache_metadata)
         sampled = rms_norm(hidden, self.weights.draft.norm, self.eps)[m.sample_indices]
         projected = self.post_projection(sampled)
         if self.head is not None:
@@ -276,7 +282,7 @@ class PreparedRound:
             scratch,
             self.metadata,
             o.pool,
-            mode="decode" if w == 1 else "verify",
+            mode="verify",
             session=o.session,
             name=name + ".target",
             workspace=o.workspace,
@@ -327,6 +333,7 @@ class PreparedRound:
             *args,
             self.drafts,
             token_limits=self.inputs.query_lengths[:b],
+            row_offsets=self.metadata.query_start_loc[:b],
         )
         proposals = (
             ()
@@ -356,6 +363,7 @@ class PreparedRound:
             draft_valid=self.valid,
             target_valid=target.valid,
             token_limits=self.inputs.query_lengths[:b],
+            consume_inputs=True,
         )
         verify.prepare()
         prepare_sampling_broadcasts(
@@ -382,6 +390,12 @@ class PreparedRound:
         )
         commit.prepare()
         self.operations = target, proposals, verify, commit
+        self.compilation_variant = (
+            "grammar"
+            if getattr(target, "grammar_delivery", None) is not None
+            or getattr(commit, "grammar_delivery", None) is not None
+            else "shared"
+        )
         self.validation.functional(session=self.session)
         self.validator.functional()
         for operation in (target, *proposals, verify, commit):
@@ -435,16 +449,44 @@ class PreparedRound:
         candidates[:, 1:].copy_(drafts)
         metadata = Metadata.pack(before, limits, states, pages, candidates, self.inputs.live_rows,
                                  token_capacity=b * w, sample_count=b * w, max_query_tokens=w)
-        hidden, logits, _, _ = self.decoder(metadata)
+        gd = getattr(target, "grammar_delivery", None)
+        row_offsets = metadata.query_start_loc[:b]
+        if gd is not None:
+            from ignition.components.grammar_delivery import publish_grammar_proposals
+
+            publish_grammar_proposals(
+                self.inputs.row_slot_ids[:b],
+                self.inputs.row_generations[:b],
+                row_offsets,
+                metadata.lengths,
+                self.inputs.live_rows,
+                metadata.query_start_loc[b:b + 1],
+                drafts,
+                self.requests.generation,
+                self.requests.status,
+                gd.last_commit_seq,
+                gd.last_emitted_count,
+                gd.last_emitted_tokens,
+                gd.mailbox.device_view,
+                self.sequence,
+            )
+        hidden, logits, deferred_sliding, _ = self.decoder(metadata)
         target_scratch = {name: torch.empty(shape, dtype=dtype, device=slots.device)
                           for name, (shape, dtype) in target.layout.items()}
-        target.run(target_scratch, logits.view(b, w, -1), candidates=drafts)
+        target.run(
+            target_scratch,
+            logits.view(b, w, -1),
+            candidates=drafts,
+            **({"row_offsets": row_offsets} if gd is not None else {}),
+        )
         verify_scratch = {name: torch.empty(shape, dtype=dtype, device=slots.device)
                           for name, (shape, dtype) in verify.layout.items()}
         acceptance = verify.run(verify_scratch, probabilities, target_scratch["probabilities"],
                                 target_scratch["valid"], disjoint=True, drafts=drafts, draft_valid=valid)
         committed = commit(logits.view(b, w, -1), acceptance=acceptance, inputs=candidates)
         counts = committed.emitted_count
+        if deferred_sliding:
+            self.decoder.commit_sliding(deferred_sliding, metadata, counts)
         selected = hidden.view(b, w, self.hidden)[torch.arange(b, device=slots.device), (counts - 1).long().clamp_min(0)]
         save_hidden(selected, self.pool.last_hidden, metadata.state_rows, counts > 0)
 
@@ -502,6 +544,8 @@ class PreparedMixedRound:
         )
         self.metadata = Metadata.allocate(tokens, b, blocks, device, samples=samples, max_query_tokens=max(prefill, w))
         scratch = Scratch.allocate(tokens, samples, o.weights.config, shard=o.weights.shard, device=device, examples=o.examples)
+        # PreparedMixedRound uses mode="extend", where sliding commits inline rather than via deferred_sliding;
+        # keep --mixed-prefill rejected at admission while circular sliding KV requires post-verify commit.
         self.decoder = PreparedDecoder(
             o.weights,
             scratch,
@@ -549,7 +593,9 @@ class PreparedMixedRound:
         args = (self.requests, dummy_slots, dummy_gens, dummy_live)
         decode_logits = self.decoder.scratch.logits[: b * w].view(b, w, -1)
         prompt_logits = self.decoder.scratch.logits[b * w :]
-        target = PreparedSpeculativeDistributions(decode_logits, *args, self.drafts, token_limits=dummy_limits)
+        target = PreparedSpeculativeDistributions(
+            decode_logits, *args, self.drafts, token_limits=dummy_limits, grammar_delivery=False
+        )
         proposals = tuple(
             PreparedDraftDistribution(
                 self.draft.logits.view(b, 1, -1),
@@ -574,6 +620,7 @@ class PreparedMixedRound:
             draft_valid=self.valid,
             target_valid=target.valid,
             token_limits=dummy_limits,
+            consume_inputs=True,
         )
         verify.prepare()
         prepare_sampling_broadcasts(
@@ -597,6 +644,7 @@ class PreparedMixedRound:
             rng=self.rng,
             token_limits=dummy_limits,
             draft_context_lag=0,
+            grammar_delivery=False,
         )
         commit.prepare()
         prompt_sampler = PreparedSampling(
@@ -609,6 +657,7 @@ class PreparedMixedRound:
             self.frame,
             self.sequence,
             sample_enabled=dummy_sample[:1],
+            grammar_delivery=False,
         )
         prompt_sampler.prepare()
         prepare_sampling_broadcast(
@@ -619,6 +668,7 @@ class PreparedMixedRound:
             name=self.name + ".prompt.sampling",
         )
         self.operations = target, proposals, verify, commit, prompt_sampler
+        self.compilation_variant = "shared"
         self.validation.functional(session=self.session)
         self.mixed_batch.functional()
         for operation in (target, *proposals, verify, commit, prompt_sampler):

@@ -7,16 +7,22 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
 from functools import partial
+import sys
 
 import torch
 
-from hyperflare_recipes.components.weights import MLPWeights
+from hyperflare_recipes.components.weights import (
+    MLPWeights,
+    SharedColumnReads,
+    fp4_down_staging_bytes,
+    transient_storage_context,
+)
 from hyperflare_recipes.components.block_fp8_weights import BlockFP8WeightLoader
 from hyperflare_recipes.components.dense_epilogues import should_pack_unpadded_k64
 from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
 from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
 from hyperflare_recipes.components.markov_sampling import fp8_markov_head
-from ignition.preparation.persistent import persistent_copy, allocated_tensor_bytes
+from ignition.preparation.persistent import active_core_storage, persistent_copy, allocated_tensor_bytes
 
 from .config import ModelConfig, row_shard_attention_encoder_layers
 from .steering import SteeringSidecar
@@ -35,7 +41,47 @@ from ignition.preparation.rebuild_manifest import (
 _UNSET = object()
 
 
-@weight_container(('router', 'correction', 'experts', 'shared', 'vision_correction'))
+def _park_on_host(host_allocator, name, tensor):
+    """Copy a loaded device tensor into device-visible mapped host memory."""
+    region = host_allocator(name, tuple(tensor.shape), tensor.dtype).device_view
+    region.copy_(tensor)
+    return region
+
+
+def bypasses_backbone_scale_compression(
+    *,
+    offload_enabled: bool = False,
+    share_expert_slabs: bool = False,
+    lcm_shards: int | None = None,
+    trellismx: bool = False,
+) -> bool:
+    """True when backbone routed experts bypass CSF scale compression and load native scales."""
+    if trellismx or offload_enabled:
+        return True
+    is_canonical_lcm = lcm_shards is not None and int(lcm_shards) > 1
+    return bool(share_expert_slabs and not is_canonical_lcm)
+
+
+def effective_backbone_scale_compression(
+    expert_scale_compression: str | None,
+    *,
+    offload_enabled: bool = False,
+    share_expert_slabs: bool = False,
+    lcm_shards: int | None = None,
+    trellismx: bool = False,
+) -> str | None:
+    """Return the effective backbone routed-expert scale compression encoding."""
+    if bypasses_backbone_scale_compression(
+        offload_enabled=offload_enabled,
+        share_expert_slabs=share_expert_slabs,
+        lcm_shards=lcm_shards,
+        trellismx=trellismx,
+    ):
+        return None
+    return expert_scale_compression
+
+
+@weight_container(('router', 'correction', 'experts', 'expert_trellis', 'shared', 'vision_correction'))
 @dataclass(frozen=True)
 class ExpertWeights:
     router: torch.Tensor
@@ -43,6 +89,7 @@ class ExpertWeights:
     experts: object
     shared: MLPWeights
     vision_correction: torch.Tensor | None = None
+    expert_trellis: object = None
 
 
 @weight_container(('attention', 'experts', 'residual', 'engram'))
@@ -69,6 +116,32 @@ def main_projection_partition(hidden_size: int, shard, *, block_size: int = 32):
     return None
 
 
+def _park_on_host(host_allocator, name, tensor):
+    """Copy a loaded device tensor into device-visible mapped host memory."""
+    region = host_allocator(name, tuple(tensor.shape), tensor.dtype).device_view
+    region.copy_(tensor)
+    return region
+
+
+def _parking_pool():
+    """Isolated transient pool for device copies parked on mapped host RAM right after loading."""
+    return transient_storage_context(active_core_storage())
+
+
+def vision_host_parked(vision: dict, host_regions) -> bool:
+    """Whether every vision/aligner tensor lives in one of the package's mapped host regions."""
+    spans = [(region.address, region.address + region.extent) for region in host_regions if not region.closed]
+    tensors = [tensor for name, tensor in vision.items() if name.startswith(("vision.", "aligner."))]
+    return bool(tensors) and all(any(start <= tensor.data_ptr() < end for start, end in spans) for tensor in tensors)
+
+
+def _retain_wo_scale_rows() -> bool:
+    """Retain WO ``scale_rows`` only when ``b12x`` lacks fused inv-RoPE ``run_inv_rope_out``."""
+    from b12x.gemm import wo_projection
+
+    return not hasattr(wo_projection, "run_inv_rope_out")
+
+
 @weight_container(('layers', 'main_projection', 'context_kv', 'main_norm', 'norm', 'markov_embedding', 'markov_head', 'confidence_head', 'draft_head'))
 @dataclass(frozen=True)
 class DSparkWeights:
@@ -83,7 +156,8 @@ class DSparkWeights:
     draft_head: object | None = None
 
     @classmethod
-    def load(cls, loader, *, confidence=False, vocabulary_parallel_sampling=False, markov_head_quantization=None):
+    def load(cls, loader, *, confidence=False, vocabulary_parallel_sampling=False, markov_head_quantization=None,
+             park_markov_embedding=None):
         config = loader.config.draft
         last = f"mtp.{config.layers - 1}"
         markov_name = last + ".markov_head.head.weight"
@@ -91,13 +165,21 @@ class DSparkWeights:
         main_rows = main_projection_partition(
             loader.config.text["hidden_size"], loader.shard, block_size=loader.block_size
         )
+        embed_name = last + ".markov_head.embed.weight"
+        if park_markov_embedding is None:
+            markov_embedding = loader.load_tensor(embed_name)
+        else:
+            with _parking_pool():
+                markov_embedding = _park_on_host(
+                    park_markov_embedding, embed_name, loader.load_tensor(embed_name, temporary=True),
+                )
         return cls(tuple(loader.load_layer(i, draft=True) for i in range(config.layers)),
             loader.load_linear("mtp.0.main_proj", rows=main_rows),
             # Keep context_kv ([1536, 5120], ~8.1 MB weight read) replicated: TP4 would save
             # ~6.1 MB/rank (~3.7 us at 1.65 TB/s), less than a second AllGather (~4.5 us).
             loader.load_linear_group(tuple(f"mtp.{i}.attn.wkv" for i in range(config.layers))),
             loader.load_tensor("mtp.0.main_norm.weight"),
-            loader.load_tensor(last + ".norm.weight"), loader.load_tensor(last + ".markov_head.embed.weight"),
+            loader.load_tensor(last + ".norm.weight"), markov_embedding,
             loader.load_padded_tensor(markov_name, rows=loader.shard.padded_partition(129280, alignment=64),
                                       temporary=temporary) if vocabulary_parallel_sampling
             else loader.load_tensor(markov_name, temporary=temporary),
@@ -123,10 +205,16 @@ class ModelWeights:
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
              vocabulary_parallel_sampling=False, engram_full_projection=None,
              row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
-             steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET):
+             steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
+             host_allocator=None, policy=None, peers=None):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
+        mem = None if policy is None else policy.memory
+        park_embedding = bool(mem is not None and mem.embed_host and host_allocator is not None)
+        park_vision = bool(mem is not None and mem.vision_host and host_allocator is not None)
+        park_markov = host_allocator if (mem is not None and mem.markov_embed_host and host_allocator is not None) else None
+        zero_rep_attention = bool(mem is not None and mem.zero_rep_attention)
         before = allocated_tensor_bytes(device)
         with DeepSeekWeightLoader(manifest, device, shard=shard, progress=progress, dspark=dspark,
                                  expert_scale_compression=expert_scale_compression,
@@ -134,13 +222,41 @@ class ModelWeights:
                                  tiered_packer=tiered_packer,
                                  share_expert_slabs=share_expert_slabs,
                                  lcm_shards=lcm_shards,
-                                 trellismx_source=trellismx_source) as loader:
-            embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
+                                 trellismx_source=trellismx_source,
+                                 host_allocator=host_allocator,
+                                 policy=policy,
+                                 row_shard_attention=row_shard_attention,
+                                 peers=peers) as loader:
+            if park_embedding:
+                with _parking_pool():
+                    embedding = _park_on_host(
+                        host_allocator, "embed.weight", loader.load_tensor("embed.weight", temporary=True),
+                    )
+                norm = loader.load_tensor("norm.weight")
+            else:
+                embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
+            if config.vision is not None and park_vision:
+                vision = {}
+                with _parking_pool():
+                    for name in loader._sources:
+                        if name.startswith(("vision.", "aligner.")):
+                            tensor = loader.load_tensor(name, temporary=True)
+                            vision[name] = _park_on_host(host_allocator, name, tensor)
+                            del tensor
+                # Keep the three tiny 10 KiB sentinel vectors resident instead of allocating 2 MiB HostRegions each.
+                for name in loader._sources:
+                    if name.startswith("image_"):
+                        vision[name] = loader.load_tensor(name, temporary=False)
+            else:
+                vision = None
+            if (park_embedding or park_vision) and torch.device(device).type == "cuda":
+                torch.cuda.empty_cache()
             head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
             draft = DSparkWeights.load(loader, confidence=confidence,
                 vocabulary_parallel_sampling=vocabulary_parallel_sampling,
-                markov_head_quantization=markov_head_quantization) if dspark else None
+                markov_head_quantization=markov_head_quantization,
+                park_markov_embedding=park_markov) if dspark else None
             if draft is not None:
                 if draft_head_quantization == "nvfp4":
                     draft = replace(draft, draft_head=nvfp4_draft_head(head))
@@ -150,14 +266,21 @@ class ModelWeights:
                     draft = replace(draft, markov_head=nvfp4_draft_head(draft.markov_head))
                 elif markov_head_quantization == "fp8":
                     draft = replace(draft, markov_head=fp8_markov_head(draft.markov_head))
-            vision = ({name: loader.load_tensor(name) for name in loader._sources
-                       if name.startswith(("vision.", "aligner.", "image_"))}
-                      if config.vision is not None else None)
-            replicated_attention = (
-                {i: loader.load_replicated_attention(i)
-                 for i in row_shard_attention_encoder_layers(config)}
-                if row_shard_attention and shard.world_size > 1 else None
-            )
+            if config.vision is not None and not park_vision:
+                vision = {name: loader.load_tensor(name) for name in loader._sources
+                          if name.startswith(("vision.", "aligner.", "image_"))}
+            replicated_attention = None
+            if row_shard_attention and shard.world_size > 1:
+                if zero_rep_attention:
+                    replicated_attention = {
+                        i: loader.load_replicated_attention_sinks(i)
+                        for i in row_shard_attention_encoder_layers(config)
+                    }
+                else:
+                    replicated_attention = {
+                        i: loader.load_replicated_attention(i)
+                        for i in row_shard_attention_encoder_layers(config)
+                    }
         steering = (
             None
             if steering_sidecar is None
@@ -179,12 +302,18 @@ class ModelWeights:
 class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
                  expert_scale_compression=None, engram_full_projection=None, tiered_packer=None,
-                 share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET):
+                 share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET,
+                 host_allocator=None, policy=None, row_shard_attention=False, peers=None):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
+        from .exl3 import Exl3DequantCache
+
+        self.config = ModelConfig.load(manifest.metadata_path)
         self.dspark = dspark
         self.expert_scale_compression = expert_scale_compression
-        if trellismx_source is _UNSET:
+        if self.config.is_exl3:
+            self.trellismx_source = None
+        elif trellismx_source is _UNSET:
             from .trellismx import resolve_trellismx_source
 
             self.trellismx_source = resolve_trellismx_source(manifest.snapshot, world_size=shard.world_size)
@@ -193,17 +322,359 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         self.tiered_packer = tiered_packer
         self.share_expert_slabs = bool(share_expert_slabs)
         self.lcm_shards = lcm_shards
+        self.policy = policy
+        self._host_allocator = host_allocator
+        self.peers, self.shared_columns = peers, None
+        mem = None if policy is None else policy.memory
+        pref = None if policy is None else policy.prefill
         self.engram_full_projection = (
             shard.world_size > 1 if engram_full_projection is None
             else bool(engram_full_projection) and shard.world_size > 1
         )
-        super().__init__(manifest, device, progress=progress, prefixes=prefixes)
-        self.config = ModelConfig.load(manifest.metadata_path)
+        self.engram_projection_gather = bool(
+            self.engram_full_projection
+            and shard.world_size > 1
+            and mem is not None
+            and mem.engram_projection_gather
+        )
         self.shard = shard
         self._expert_scale_scratch = {}
+        self._exl3_cache = Exl3DequantCache()
+        super().__init__(
+            manifest,
+            device,
+            progress=progress,
+            prefixes=prefixes,
+            retain_linear_scale_rows=bool(self.config.is_exl3),
+        )
+        tensors = getattr(manifest, "tensors", None)
+        if tensors is not None:
+            self._all_names: frozenset[str] = frozenset(tensors.keys()) | frozenset(self._sources)
+        else:
+            self._all_names = frozenset(self._sources)
+        self._wo_a_sliced_prefixes: frozenset[str] = frozenset(
+            name.split(".wo_a.slice.", 1)[0]
+            for name in self._all_names
+            if ".wo_a.slice." in name
+        )
+        self._contiguous_attn_layers = (
+            frozenset(row_shard_attention_encoder_layers(self.config))
+            if (
+                row_shard_attention
+                and shard.world_size > 1
+                and mem is not None
+                and mem.zero_rep_attention
+                and (pref is None or pref.weight_prepack)
+            )
+            else frozenset()
+        )
+
+    def close(self) -> None:
+        """Release loader-scoped transient GPU helper caches."""
+        self._exl3_cache.clear()
+        self._expert_scale_scratch.clear()
+
+    def __exit__(self, *exc):
+        shared, self.shared_columns = self.shared_columns, None
+        try:
+            if shared is not None:
+                if exc[0] is None:
+                    try:
+                        shared.close()
+                    except BaseException:
+                        shared.close_local()
+                        super().__exit__(*sys.exc_info())
+                        raise
+                else:
+                    try:
+                        shared.close_local()
+                    except Exception:
+                        pass
+            return super().__exit__(*exc)
+        finally:
+            self.close()
+
+    def _shared_reads(self):
+        """Read column-sharded projections once per host via peer staging (``SharedColumnReads``)."""
+        if self.peers is None or self.shard.world_size < 2:
+            return None
+        if self.shared_columns is None:
+            group, peer_storage = self.peers
+            c = self.config.text
+            expert_cap = -(-c["n_routed_experts"] // self.shard.world_size) * fp4_down_staging_bytes(
+                c["hidden_size"], c["moe_intermediate_size"], 32
+            )
+            min_dense = -(-max(c["o_groups"] * c["o_lora_rank"], 6144) // 4096) * 4096
+            capacity = max(expert_cap, min_dense)
+            self.shared_columns = SharedColumnReads(group, peer_storage, self.device, capacity)
+        return self.shared_columns
+
+    def _shared_column_reads(self):
+        return self._shared_reads()
+
+    @property
+    def block_size(self):
+        if getattr(self.config, "is_exl3", False):
+            return 32
+        return super().block_size
+
+    def _manifest_names(self) -> frozenset[str]:
+        all_names = getattr(self, "_all_names", None)
+        if all_names is not None:
+            return all_names
+        return frozenset(self._sources)
+
+    def _has_sliced_wo_a(self, attn_prefix: str) -> bool:
+        cached = getattr(self, "_wo_a_sliced_prefixes", None)
+        if cached is not None:
+            return attn_prefix in cached
+        slice_prefix = f"{attn_prefix}.wo_a.slice."
+        return any(k.startswith(slice_prefix) for k in self._manifest_names())
+
+    def _exl3_companion_keys(self, prefix: str) -> tuple[str, ...]:
+        if not getattr(self.config, "is_exl3", False):
+            return ()
+        names = self._manifest_names()
+        return tuple(
+            f"{prefix}.{suffix}"
+            for suffix in ("trellis", "suh", "svh", "mul1")
+            if f"{prefix}.{suffix}" in names
+        )
+
+    def _has_exl3_linear(self, prefix: str) -> bool:
+        return getattr(self.config, "is_exl3", False) and f"{prefix}.trellis" in self._sources
+
+    def _reject_conflicting_exl3_weight(self, prefix: str) -> None:
+        if not getattr(self.config, "is_exl3", False):
+            return
+        from .exl3 import _validate_exl3_representation_exclusivity
+
+        _validate_exl3_representation_exclusivity(self, prefix)
+
+    def _is_exl3_unquantized_float_linear(self, prefix: str) -> bool:
+        if not getattr(self.config, "is_exl3", False):
+            return False
+        weight_key = f"{prefix}.weight"
+        if weight_key not in self._sources:
+            return False
+        dtype = self._sources[weight_key].dtype
+        if dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            return False
+        if f"{prefix}.scale" in self._manifest_names():
+            raise ValueError(
+                f"{prefix}: conflicting floating-point {weight_key} ({dtype}) and "
+                f"{prefix}.scale on the same projection"
+            )
+        return True
+
+    def load_linear_columns(self, prefix, column_ranges, *, rows=None, contiguous_pair: bool = False):
+        if getattr(self.config, "is_exl3", False):
+            self._reject_conflicting_exl3_weight(prefix)
+            if self._is_exl3_unquantized_float_linear(prefix):
+                from dataclasses import replace as _replace
+                from hyperflare_recipes.components.block_fp8_weights import _pack_mxfp8_pair_persistent
+                from .exl3 import quantize_float_source_to_mxfp8_blocks
+
+                column_ranges = tuple(column_ranges)
+                if not column_ranges:
+                    raise ValueError("a projection requires at least one input-column range")
+                part = quantize_float_source_to_mxfp8_blocks(
+                    self,
+                    prefix,
+                    rows=rows,
+                    columns=column_ranges,
+                    temporary=contiguous_pair,
+                )
+                packed = self._pack_blocks([part], dim=1, temporary=contiguous_pair)
+                if contiguous_pair:
+                    return _replace(packed, weight=_pack_mxfp8_pair_persistent(packed.weight))
+                return packed
+        return super().load_linear_columns(
+            prefix, column_ranges, rows=rows, contiguous_pair=contiguous_pair
+        )
+
+    def _dense_blocks(self, prefix, *, rows=None, columns=None, pad=False, temporary=True, k_alignment=128):
+        if getattr(self.config, "is_exl3", False):
+            self._reject_conflicting_exl3_weight(prefix)
+            weight_key = f"{prefix}.weight"
+            exl3_keys = self._exl3_companion_keys(prefix)
+            if weight_key not in self._sources and exl3_keys:
+                from .exl3 import quantize_mul1_source_to_mxfp8_blocks
+
+                return quantize_mul1_source_to_mxfp8_blocks(
+                    self,
+                    prefix,
+                    rows=rows,
+                    columns=columns,
+                    pad=pad,
+                    temporary=temporary,
+                    k_alignment=k_alignment,
+                )
+            if self._is_exl3_unquantized_float_linear(prefix):
+                from .exl3 import quantize_float_source_to_mxfp8_blocks
+
+                return quantize_float_source_to_mxfp8_blocks(
+                    self,
+                    prefix,
+                    rows=rows,
+                    columns=columns,
+                    pad=pad,
+                    temporary=temporary,
+                    k_alignment=k_alignment,
+                )
+            weight_src = self._sources.get(weight_key)
+            if weight_src is not None and len(weight_src.shape) == 2:
+                from .exl3 import _validate_expected_exl3_shape
+
+                _validate_expected_exl3_shape(
+                    self,
+                    prefix,
+                    int(weight_src.shape[0]),
+                    int(weight_src.shape[1]),
+                    None,
+                )
+        return super()._dense_blocks(
+            prefix, rows=rows, columns=columns, pad=pad, temporary=temporary, k_alignment=k_alignment
+        )
+
+    def load_attention_output(self, prefix, groups, *, pad=False, **kwargs):
+        if getattr(self.config, "is_exl3", False):
+            names = self._manifest_names()
+            has_sliced_wo_a = self._has_sliced_wo_a(prefix)
+            unsliced_wo_a = [
+                f"{prefix}.wo_a.{suffix}"
+                for suffix in ("weight", "scale", "trellis", "suh", "svh", "mul1")
+                if f"{prefix}.wo_a.{suffix}" in names
+            ]
+            if has_sliced_wo_a and unsliced_wo_a:
+                raise ValueError(
+                    f"{prefix}.wo_a: conflicting sliced ({prefix}.wo_a.slice.*) and unsliced "
+                    f"({", ".join(unsliced_wo_a)}) representations on the same attention layer"
+                )
+            if has_sliced_wo_a:
+                from .exl3 import load_exl3_attention_output
+
+                return load_exl3_attention_output(self, prefix, groups, pad=pad)
+        return super().load_attention_output(prefix, groups, pad=pad, **kwargs)
+
+    def load_tensor(self, name: str, *, dtype: torch.dtype | None = None, extent=None, temporary=False) -> torch.Tensor:
+        if getattr(self.config, "is_exl3", False) and name.endswith(".weight"):
+            self._reject_conflicting_exl3_weight(name[:-7])
+        if (
+            getattr(self.config, "is_exl3", False)
+            and name.endswith(".weight")
+            and name not in self._sources
+            and extent is None
+            and self._has_exl3_linear(name[:-7])
+        ):
+            from .exl3 import dequantize_mul1_source_slice
+
+            return dequantize_mul1_source_slice(
+                self,
+                name[:-7],
+                out_dtype=torch.bfloat16 if dtype is None else dtype,
+                temporary=temporary,
+            )
+        return super().load_tensor(name, dtype=dtype, extent=extent, temporary=temporary)
+
+    def _exl3_fp16_promoted_dtype(self, name: str) -> torch.dtype | None:
+        if (
+            not getattr(self.config, "is_exl3", False)
+            or name not in self._sources
+            or self._sources[name].dtype != torch.float16
+        ):
+            return None
+        if name.endswith((".gate.bias", ".gate.bias_vl", ".attn_sink")):
+            return torch.float32
+        return torch.bfloat16
+
+    def _queue_tensor(self, name, *, dtype=None, extent=None, temporary=False):
+        if getattr(self.config, "is_exl3", False) and name.endswith(".weight"):
+            self._reject_conflicting_exl3_weight(name[:-7])
+        if dtype is None:
+            dtype = self._exl3_fp16_promoted_dtype(name)
+        return super()._queue_tensor(name, dtype=dtype, extent=extent, temporary=temporary)
+
+    def _validate_padded_source_shape(self, name: str, source) -> None:
+        if name == "head.weight":
+            expected = (
+                int(self.config.text["vocab_size"]),
+                int(self.config.text["hidden_size"]),
+            )
+            if tuple(source.shape) != expected:
+                raise ValueError(
+                    f"{name}: expected global shape {expected} before TP padding, got {tuple(source.shape)}"
+                )
+        elif name.endswith(".markov_head.head.weight"):
+            expected = (
+                int(self.config.text["vocab_size"]),
+                int(self.config.text.get("dspark_markov_rank", 256)),
+            )
+            if tuple(source.shape) != expected:
+                raise ValueError(
+                    f"{name}: expected global shape {expected} before TP padding, got {tuple(source.shape)}"
+                )
+        elif name.endswith(".attn_sink"):
+            expected_rows = int(self.config.text["num_attention_heads"])
+            if len(source.shape) != 1 or int(source.shape[0]) != expected_rows:
+                raise ValueError(
+                    f"{name}: expected {expected_rows} attention heads before TP padding, got {tuple(source.shape)}"
+                )
+
+    def load_padded_tensor(self, name: str, *, rows: tuple[int, int], temporary=False) -> torch.Tensor:
+        if getattr(self.config, "is_exl3", False) and name.endswith(".weight"):
+            self._reject_conflicting_exl3_weight(name[:-7])
+        if (
+            getattr(self.config, "is_exl3", False)
+            and name.endswith(".weight")
+            and name not in self._sources
+            and self._has_exl3_linear(name[:-7])
+        ):
+            from .exl3 import dequantize_mul1_source_slice
+
+            return dequantize_mul1_source_slice(
+                self,
+                name[:-7],
+                rows=rows,
+                pad=True,
+                out_dtype=torch.bfloat16,
+                temporary=temporary,
+            )
+        if name in self._sources:
+            self._validate_padded_source_shape(name, self._sources[name])
+        promoted_dtype = self._exl3_fp16_promoted_dtype(name)
+        if promoted_dtype is not None:
+            # Load FP16 padded weights as BF16 and FP16 attn_sink as FP32 to match native DeepSeek V4.1 contracts.
+            from hyperflare_recipes.components.weights import _aligned_range
+            from ignition.preparation.persistent import persistent_zeros
+
+            self._require_open()
+            source = self._sources[name]
+            first, last = _aligned_range(rows, max(source.shape[0], rows[1]), 1)
+            zeros = torch.zeros if temporary else persistent_zeros
+            target = zeros((last - first, *source.shape[1:]), dtype=promoted_dtype, device=self.device)
+            count = max(0, min(last, source.shape[0]) - first)
+            if count:
+                self._copy(target[:count], source[first:first + count])
+            self._session.flush()
+            return target
+        return super().load_padded_tensor(name, rows=rows, temporary=temporary)
 
     def load_experts(self, prefixes, interval, *, scale_compression=..., layer=None, draft=False):
         text = self.config.text
+        if getattr(self.config, "is_exl3", False):
+            from .exl3 import load_exl3_mul1_experts
+
+            return load_exl3_mul1_experts(
+                self,
+                prefixes,
+                hidden_size=text["hidden_size"],
+                intermediate_size=text["moe_intermediate_size"],
+                intermediate_range=interval,
+                swiglu_limit=text["swiglu_limit"],
+                layer=layer,
+                draft=draft,
+            )
         if not draft and self.trellismx_source is not None:
             if layer is None:
                 raise ValueError("load_experts requires layer index when loading TrellisMX sidecars")
@@ -225,7 +696,8 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         return self.load_mxfp4_experts(prefixes, hidden_size=text["hidden_size"],
             intermediate_size=text["moe_intermediate_size"], intermediate_range=interval,
             swiglu_limit=text["swiglu_limit"], scale_name="scale", projection_names=("w3", "w1", "w2"),
-            scale_compression=compression, scale_scratch=self._expert_scale_scratch)
+            scale_compression=compression, scale_scratch=self._expert_scale_scratch,
+            shared_columns=self._shared_reads())
 
     def load_logical_experts(self, prefixes, interval):
         """Load raw packed logical MXFP4 expert slices ``(w3_u8, w1_u8, w2_u8)`` for canonical atom packing."""
@@ -242,10 +714,27 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         return {name for name in super()._selected_names()
                 if (name.startswith("layers.") or (self.dspark and name.startswith("mtp."))
                     or name.startswith(("vision.", "aligner.", "image_"))
-                    or name in ("embed.weight", "norm.weight", "head.weight"))
+                    or name in ("embed.weight", "norm.weight", "head.weight",
+                                "head.trellis", "head.suh", "head.svh", "head.mul1"))
                 and ".engram.embed." not in name
                 and not (self.trellismx_source is not None
                          and name.startswith("layers.") and ".ffn.experts." in name)}
+
+    def load_replicated_attention_sinks(self, layer):
+        """Load the 256-byte FP32 ``attn_sink`` vector (plus static ``wo_b_full`` when ``policy.memory.rep_wob`` is set)."""
+        text = self.config.text
+        attn = f"layers.{layer}.attn"
+        all_sink = (0, text["num_attention_heads"])
+        result = {
+            "sink_full": self.load_padded_tensor(attn + ".attn_sink", rows=all_sink),
+        }
+        mem = None if self.policy is None else self.policy.memory
+        if mem is not None and mem.rep_wob and isinstance(self, BlockFP8WeightLoader):
+            all_groups = (0, text["o_groups"] * text["o_lora_rank"])
+            result["wo_b_full"] = self.load_attention_wo_b(
+                attn, all_groups, pad=False, retain_scale_rows=_retain_wo_scale_rows(),
+            )
+        return result
 
     def load_replicated_attention(self, layer):
         text = self.config.text
@@ -253,9 +742,12 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         all_heads = (0, text["num_attention_heads"] * text["head_dim"])
         all_groups = (0, text["o_groups"] * text["o_lora_rank"])
         all_sink = (0, text["num_attention_heads"])
+        wo_kw = {"pad": True}
+        if isinstance(self, BlockFP8WeightLoader):
+            wo_kw["retain_scale_rows"] = _retain_wo_scale_rows()
         return {
             "q_b_full": self.load_linear_group((attn + ".wq_b",), row_ranges=(all_heads,), pad=True),
-            "output_full": self.load_attention_output(attn, all_groups, pad=True),
+            "output_full": self.load_attention_output(attn, all_groups, **wo_kw),
             "sink_full": self.load_padded_tensor(attn + ".attn_sink", rows=all_sink),
         }
 
@@ -266,10 +758,32 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         first, last = shard.padded_partition(8)
         heads = first * 8 * 512, last * 8 * 512
         groups = first * 1024, last * 1024
+        prepack_attn = not draft and layer in getattr(self, "_contiguous_attn_layers", ())
+        qb_kw = {"row_ranges": (heads,), "pad": True}
+        wo_kw = {"pad": True}
+        if isinstance(self, BlockFP8WeightLoader):
+            wo_kw["retain_scale_rows"] = _retain_wo_scale_rows()
+            policy = getattr(self, "policy", None)
+            dec = None if policy is None else policy.decode
+            is_offload = bool(
+                getattr(policy, "tiered_offload", False)
+                or getattr(self, "tiered_packer", None) is not None
+            )
+            if (
+                shard.world_size == 2
+                and dec is not None
+                and dec.use_cute_megakernel
+                and not is_offload
+                and (dec.cute_megakernel_draft if draft else True)
+            ):
+                wo_kw["tiled"] = False
+            if prepack_attn:
+                qb_kw["contiguous_pair"] = True
+                wo_kw["contiguous_pair"] = True
         result = {
             "qkv_a": self.load_linear_group((attn + ".wq_a", attn + ".wkv")),
-            "q_b": self.load_linear_group((attn + ".wq_b",), row_ranges=(heads,), pad=True),
-            "output": self.load_attention_output(attn, groups, pad=True),
+            "q_b": self.load_linear_group((attn + ".wq_b",), **qb_kw),
+            "output": self.load_attention_output(attn, groups, **wo_kw),
             "q_norm": self.load_tensor(attn + ".q_norm.weight"),
             "kv_norm": self.load_tensor(attn + ".kv_norm.weight"),
             "sink": self.load_padded_tensor(attn + ".attn_sink", rows=(first * 8, last * 8)),
@@ -316,10 +830,18 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                     logical_loader=lambda: self.load_logical_experts(expert_prefixes, interval),
                 )
         else:
+            # Single-slab (non-canonical) shared extents pack uncompressed 4-tensor slabs
+            # and therefore bypass CSF scale compression; canonical LCM resident sharing
+            # (lcm_shards > 1) packs 2-tensor FP4 atoms and keeps per-TP CSF scales.
+            bypass_scale_compression = not draft and bypasses_backbone_scale_compression(
+                share_expert_slabs=self.share_expert_slabs,
+                lcm_shards=self.lcm_shards,
+                trellismx=self.trellismx_source is not None,
+            )
             experts = self.load_experts(
                 [f"{ffn}.experts.{i}" for i in range(self.config.draft.experts if draft else text["n_routed_experts"])],
                 interval,
-                scale_compression=None if (not draft and self.share_expert_slabs) else ...,
+                scale_compression=None if bypass_scale_compression else ...,
                 layer=layer,
                 draft=draft,
             )
@@ -330,9 +852,17 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         )
         shared = MLPWeights(self.load_linear_group((ffn + ".shared_experts.w1", ffn + ".shared_experts.w3"),
             row_ranges=(interval, interval)), shared_down)
+        expert_trellis = None
+        if getattr(self.config, "is_exl3", False):
+            rep = getattr(experts, "representation", None)
+            rep_val = None if rep is None else getattr(rep, "value", None)
+            expert_trellis = None if rep_val is None else getattr(rep_val, "trellis", None)
+            if expert_trellis is None:
+                raise ValueError(f"{ffn}: EXL3 MUL1 preparation did not retain TrellisWeightState")
         routed = ExpertWeights(self.load_tensor(ffn + ".gate.weight"),
             self.load_tensor(ffn + ".gate.bias"), experts, shared,
-            self.load_tensor(ffn + ".gate.bias_vl") if self.config.vision is not None else None)
+            self.load_tensor(ffn + ".gate.bias_vl") if self.config.vision is not None else None,
+            expert_trellis=expert_trellis)
         residual = {name: self.load_tensor(prefix + "." + name) for name in (
             "hc_attn_fn", "hc_attn_base", "hc_attn_scale", "hc_ffn_fn", "hc_ffn_base", "hc_ffn_scale",
             "attn_norm.weight", "ffn_norm.weight")}
@@ -347,17 +877,42 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                     24, shard.rank, shard.world_size, lcm_shards=self.lcm_shards
                 )
             )
-            engram = {"projection": self.load_linear_columns(prefix + ".engram.wkv",
-                ((head * 256, (head + 1) * 256) for head in engram_heads)),
-                "weight": persistent_copy(self.load_tensor(prefix + ".engram.q_weight", dtype=torch.float32, temporary=True)
-                          * self.load_tensor(prefix + ".engram.k_weight", dtype=torch.float32, temporary=True))}
-            if self.engram_full_projection:
-                engram["projection_full"] = self.load_linear_columns(prefix + ".engram.wkv",
-                    ((head * 256, (head + 1) * 256)
-                     for r in range(shard.world_size)
-                     for head in EmbeddingHeadPartition.rank_heads(
-                         24, r, shard.world_size, lcm_shards=self.lcm_shards
-                     )))
+            weight = persistent_copy(
+                self.load_tensor(prefix + ".engram.q_weight", dtype=torch.float32, temporary=True)
+                * self.load_tensor(prefix + ".engram.k_weight", dtype=torch.float32, temporary=True)
+            )
+            if self.engram_projection_gather and isinstance(self, BlockFP8WeightLoader):
+                # Store only this rank's 1/W shard (51.56 MiB/layer vs 154.69 MiB replicated -> -206.25 MiB/GPU
+                # across L1+L14) packed contiguously as (values, scale_mma) so prefill streams remote rank-blocks.
+                local_proj = self.load_linear_columns(
+                    prefix + ".engram.wkv",
+                    ((head * 256, (head + 1) * 256) for head in engram_heads),
+                    contiguous_pair=True,
+                )
+                engram = {
+                    "projection": local_proj,
+                    "projection_gather": True,
+                    "weight": weight,
+                }
+            else:
+                engram = {
+                    "projection": self.load_linear_columns(
+                        prefix + ".engram.wkv",
+                        ((head * 256, (head + 1) * 256) for head in engram_heads),
+                    ),
+                    "weight": weight,
+                }
+                if self.engram_full_projection:
+                    engram["projection_full"] = self.load_linear_columns(
+                        prefix + ".engram.wkv",
+                        (
+                            (head * 256, (head + 1) * 256)
+                            for r in range(shard.world_size)
+                            for head in EmbeddingHeadPartition.rank_heads(
+                                24, r, shard.world_size, lcm_shards=self.lcm_shards
+                            )
+                        ),
+                    )
         return LayerWeights(result, routed, residual, engram)
 
 
@@ -805,8 +1360,38 @@ def annotate_deepseek41_weights(
             unpadded=unpadded_intermediate,
             expected_k=local_intermediate,
         )
+        def _annotate_mul1_trellis(expert_weights: ExpertWeights) -> bool:
+            impl = getattr(expert_weights.experts, "_impl", None)
+            rep = None if impl is None else getattr(impl, "representation", None)
+            rep_val = None if rep is None else getattr(rep, "value", None)
+            trellis = getattr(expert_weights, "expert_trellis", None)
+            if trellis is None and rep_val is not None:
+                trellis = getattr(rep_val, "trellis", None)
+            is_mul1 = (
+                getattr(trellis, "codebook", None) == "mul1"
+                or getattr(rep_val, "trellis_codebook", None) == "mul1"
+            )
+            if not is_mul1:
+                return False
+            _annotate_tree(expert_weights.experts, opaque)
+            if trellis is not None:
+                _annotate_tree(trellis, opaque)
+            if impl is not None:
+                for attr in ("a1_gscale", "w1_alphas", "a2_gscale", "w2_alphas"):
+                    tensor = getattr(impl, attr, None)
+                    if isinstance(tensor, torch.Tensor):
+                        annotate_partition(tensor, replicated)
+            scale_owner = trellis if trellis is not None else rep_val
+            if scale_owner is not None:
+                for attr in ("gate_suh", "up_suh", "down_svh"):
+                    tensor = getattr(scale_owner, attr, None)
+                    if isinstance(tensor, torch.Tensor):
+                        annotate_partition(tensor, replicated)
+            return True
+
         if draft:
-            _annotate_tree(exp.experts, opaque)
+            if not _annotate_mul1_trellis(exp):
+                _annotate_tree(exp.experts, opaque)
         elif getattr(exp.experts, "_is_trellis_p8", False):
             _annotate_trellismx_experts(
                 exp.experts,
@@ -821,13 +1406,14 @@ def annotate_deepseek41_weights(
         else:
             # Resident backbone experts keep replicated unit per-expert scales while packed
             # weights and block scales follow TP-specific layouts or StridedInitializer.
-            _annotate_tree(exp.experts, opaque)
-            impl = getattr(exp.experts, "_impl", None)
-            if impl is not None:
-                for attr in ("a1_gscale", "w1_alphas", "a2_gscale", "w2_alphas"):
-                    tensor = getattr(impl, attr, None)
-                    if isinstance(tensor, torch.Tensor):
-                        annotate_partition(tensor, replicated)
+            if not _annotate_mul1_trellis(exp):
+                _annotate_tree(exp.experts, opaque)
+                impl = getattr(exp.experts, "_impl", None)
+                if impl is not None:
+                    for attr in ("a1_gscale", "w1_alphas", "a2_gscale", "w2_alphas"):
+                        tensor = getattr(impl, attr, None)
+                        if isinstance(tensor, torch.Tensor):
+                            annotate_partition(tensor, replicated)
             if _is_resident_trellismx_experts(exp.experts):
                 _annotate_trellismx_experts(
                     exp.experts,

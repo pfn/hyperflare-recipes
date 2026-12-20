@@ -5,17 +5,20 @@
 """Prepared b12x reductions and gathers embedded in compiled CUDA graphs.
 
 Ranks on one host communicate through b12x PCIe runtimes; ranks on separate
-DGX Sparks through RoCEnante (b12x.comm.roce), whose one-shot all-reduce and
-all-gather are captured in the same graphs. A component given no runtime serves
+DGX Sparks through RoCEnante (`ignition.components.roce`), whose one-shot
+all-reduce and all-gather are captured in the same graphs. A component given
+no runtime serves
 one rank: the reduction or gather is the rank's own values, copied into the
 output its consumers read.
 """
 
+from contextlib import contextmanager
+from dataclasses import dataclass
 import inspect
 import itertools
 from math import prod
+import sys
 import weakref
-from dataclasses import dataclass
 
 import torch
 import triton
@@ -28,6 +31,7 @@ _OWNERS = weakref.WeakValueDictionary()
 _HANDLES = itertools.count()
 _ZERO_ADDENDS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _ZERO_ADDEND_MAX: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_PRIME_LIVE_ROWS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
 def _can_weakref_key(obj) -> bool:
@@ -46,15 +50,49 @@ def _zero_addend_scope(session, runtime):
     return scope if _can_weakref_key(scope) else None
 
 
+def _ensure_priming_finalizer(scope) -> None:
+    if not _can_weakref_key(scope):
+        return
+    if scope in _ZERO_ADDEND_MAX:
+        return
+    _ZERO_ADDEND_MAX[scope] = {}
+    register = getattr(scope, "register_finalizer", None)
+    if callable(register):
+        scope_ref = weakref.ref(scope)
+
+        def _release_zero_addend():
+            target_scope = scope_ref()
+            if target_scope is not None:
+                _ZERO_ADDENDS.pop(target_scope, None)
+                _ZERO_ADDEND_MAX.pop(target_scope, None)
+                _PRIME_LIVE_ROWS.pop(target_scope, None)
+
+        register(_release_zero_addend)
+
+
 def _register_zero_addend(scope, source: torch.Tensor) -> None:
     if not _can_weakref_key(scope) or not source.is_contiguous():
         return
-    sizes = _ZERO_ADDEND_MAX.get(scope)
-    if sizes is None:
-        sizes = {}
-        _ZERO_ADDEND_MAX[scope] = sizes
+    _ensure_priming_finalizer(scope)
+    sizes = _ZERO_ADDEND_MAX[scope]
     key = (source.device, source.dtype)
     sizes[key] = max(sizes.get(key, 0), source.numel())
+
+
+def _shared_prime_live(scope, rows: int, device: torch.device) -> torch.Tensor:
+    """Return a session-scoped 1-element int32 live-row tensor released on finalization."""
+    if not _can_weakref_key(scope):
+        return torch.tensor([rows], dtype=torch.int32, device=device)
+    cache = _PRIME_LIVE_ROWS.get(scope)
+    if cache is None:
+        cache = {}
+        _PRIME_LIVE_ROWS[scope] = cache
+    key = (device, int(rows))
+    buf = cache.get(key)
+    if buf is None:
+        buf = torch.tensor([int(rows)], dtype=torch.int32, device=device)
+        cache[key] = buf
+    return buf
 
 
 def _shared_zero_addend(scope, source: torch.Tensor) -> torch.Tensor:
@@ -77,6 +115,45 @@ def _shared_zero_addend(scope, source: torch.Tensor) -> torch.Tensor:
 
 # Staging bank of one single-host variable-length gather (PreparedVarlenGather), in bytes.
 VARLEN_BANK_BYTES = 4 << 20
+DMA_PREFILL_TOKENS = 1024
+
+
+def one_shot_all_reduce_tokens(
+    *,
+    decode_tokens: int,
+    prefill_capacities,
+    dma_threshold: int = DMA_PREFILL_TOKENS,
+    draft_tokens: int = 0,
+    prompt_logprobs: bool = False,
+    extra_tokens: int = 0,
+) -> int:
+    """Return the largest token count routed over the one-shot all-reduce channel.
+
+    Prefill capacities at or above ``dma_threshold`` use the separate DMA
+    prefill channel, so the one-shot channel only needs to cover decode,
+    speculative drafting, explicit extra bounds, and prefill or scored-prefill
+    capacities strictly below ``dma_threshold``.
+    """
+    from hyperflare_recipes.components.prompt_logprobs import scored_prefill_capacities
+
+    if type(decode_tokens) is not int or decode_tokens <= 0:
+        raise ValueError("decode_tokens must be a positive integer")
+    if type(dma_threshold) is not int or dma_threshold <= 0:
+        raise ValueError("dma_threshold must be a positive integer")
+    if any(type(value) is not int or value < 0 for value in (draft_tokens, extra_tokens)):
+        raise ValueError("draft_tokens and extra_tokens must be nonnegative integers")
+    prefills = tuple(prefill_capacities)
+    if not prefills or any(type(capacity) is not int or capacity <= 0 for capacity in prefills):
+        raise ValueError("prefill_capacities must contain positive integers")
+    candidates = [decode_tokens, draft_tokens, extra_tokens]
+    candidates.extend(capacity for capacity in prefills if capacity < dma_threshold)
+    if prompt_logprobs:
+        candidates.extend(
+            capacity
+            for capacity in scored_prefill_capacities(max(prefills))
+            if capacity < dma_threshold
+        )
+    return max(candidates)
 
 
 def create_all_reduce_runtime(
@@ -116,6 +193,36 @@ def create_all_reduce_runtime(
         hierarchical_deferred_consumption=hierarchical_deferred_consumption,
         hierarchical_threads=hierarchical_threads,
     )
+
+
+def create_sm_all_gather_runtime(
+    group,
+    device,
+    *,
+    max_bytes,
+    ipc=None,
+    threads=None,
+    block_limit=None,
+    stream_affine=False,
+):
+    """Allocate a zero-DMA SM-P2P PCIe all-gather channel over symmetric peer staging."""
+    import torch.distributed as dist
+    from b12x.comm.pcie import SmP2PAllGather
+
+    world_size = dist.get_world_size(group)
+    if world_size < 2 or type(max_bytes) is not int or max_bytes <= 0:
+        raise ValueError("SM-P2P all-gather requires world_size >= 2 and positive integer max_bytes")
+    kwargs = dict(
+        exchange_group=group,
+        device=device,
+        max_bytes=max_bytes,
+        ipc=ipc,
+        block_limit=block_limit,
+        stream_affine=stream_affine,
+    )
+    if threads is not None:
+        kwargs["threads"] = threads
+    return SmP2PAllGather.from_exchange_group(**kwargs)
 
 
 def create_all_gather_runtime(
@@ -166,7 +273,15 @@ def create_result_broadcast_runtime(group, device, *, layouts, ipc=None):
         columns=256 * dist.get_world_size(group), ipc=ipc)
 
 
-def create_dma_all_reduce_runtime(group, device, *, max_tokens, hidden_size, ipc=None, element_bytes=2):
+def create_dma_all_reduce_runtime(
+    group,
+    device,
+    *,
+    max_tokens,
+    hidden_size,
+    ipc=None,
+    element_bytes=2,
+):
     """Allocate a b12x copy-engine ring for prefill reductions in caller-owned shared storage."""
     from b12x.comm.pcie import DmaAllReduce
 
@@ -174,7 +289,40 @@ def create_dma_all_reduce_runtime(group, device, *, max_tokens, hidden_size, ipc
         raise ValueError("all-reduce capacities must be positive integers")
     if element_bytes not in (2, 4):
         raise ValueError("all-reduce storage must use two- or four-byte elements")
-    return DmaAllReduce(exchange_group=group, device=device, max_bytes=max_tokens * hidden_size * element_bytes, ipc=ipc)
+    return DmaAllReduce(
+        exchange_group=group,
+        device=device,
+        max_bytes=max_tokens * hidden_size * element_bytes,
+        ipc=ipc,
+    )
+
+
+def create_prefill_dma_all_reduce_runtime(
+    group,
+    device,
+    *,
+    max_tokens,
+    hidden_size,
+    ipc=None,
+    element_bytes=2,
+    async_transfer_enabled: bool = False,
+):
+    """Allocate a copy-engine prefill all-reduce runtime, or return None when AsyncTransfer is active.
+
+    Helios rejects combining peer DMA copy nodes with AsyncTransfer channels, so recipes using
+    tiered MoE offloading or other AsyncTransfer channels omit the DMA ring and route prefill
+    reductions through the SM AllReduce runtime.
+    """
+    if async_transfer_enabled:
+        return None
+    return create_dma_all_reduce_runtime(
+        group,
+        device,
+        max_tokens=max_tokens,
+        hidden_size=hidden_size,
+        ipc=ipc,
+        element_bytes=element_bytes,
+    )
 
 
 def packed_broadcast_layout(fields):
@@ -191,7 +339,7 @@ def packed_broadcast_layout(fields):
 
 def _roce(runtime):
     """True for a RoCEnante runtime joining ranks on separate hosts."""
-    from b12x.comm import roce
+    from ignition.components import roce
 
     return isinstance(runtime, roce.AllReduce)
 
@@ -210,7 +358,16 @@ def _roce_reserve_sms(runtime) -> int:
 
 def _collective_reserve_sms(runtime) -> int:
     """Minimum SMs cooperative kernels must leave free alongside a concurrent collective."""
-    return _roce_reserve_sms(runtime) if _roce(runtime) else 2
+    if _roce(runtime):
+        return _roce_reserve_sms(runtime)
+    if _sm_p2p_all_gather(runtime):
+        blocks = getattr(runtime, "blocks", None)
+        if isinstance(blocks, bool) or not isinstance(blocks, int) or blocks <= 0:
+            raise ValueError(
+                f"SM-P2P all-gather runtime blocks must be a positive integer, got {blocks!r}"
+            )
+        return blocks
+    return 2
 
 
 def _accepts_keyword(fn, name: str) -> bool:
@@ -247,9 +404,36 @@ def _roce_supports_addend(runtime, source) -> bool:
     return True
 
 
+def _roce_supports_reduce_scatter_addend(runtime, source) -> bool:
+    """True when this RoCE runtime fuses ``addend`` in-kernel for ``reduce_scatter(source)``."""
+    if not _accepts_keyword(getattr(runtime, "reduce_scatter", None), "addend"):
+        return False
+    uses_ring_rs = getattr(runtime, "_uses_ring_rs_ag", None)
+    if callable(uses_ring_rs):
+        nbytes = source.numel() * source.element_size()
+        in_ring_rs = (
+            uses_ring_rs(nbytes, operation="ring_rs")
+            if _accepts_keyword(uses_ring_rs, "operation")
+            else uses_ring_rs(nbytes)
+        )
+        if in_ring_rs and not getattr(runtime, "supports_ring_rs_addend", False):
+            return False
+    return True
+
+
+def _validate_reduce_scatter_addend(source: torch.Tensor, addend: torch.Tensor) -> None:
+    if (
+        addend.shape != source.shape
+        or addend.dtype != source.dtype
+        or addend.device != source.device
+        or not addend.is_contiguous()
+    ):
+        raise ValueError("reduce-scatter addend must be contiguous and match source shape, dtype, and device")
+
+
 def _roce_plan(runtime, coordinator, surface):
     """One fixed RoCEnante plan; every operation's geometry is validated by the runtime at launch."""
-    from b12x.comm import roce
+    from ignition.components import roce
 
     query = roce.query_from_runtime(runtime, surface=surface, call={"dtypes": ("bfloat16",)},
                                     topology="roce_rdma", peer_hosts=coordinator.hosts)
@@ -298,6 +482,54 @@ def _all_reduce_addend_dep(source: torch.Tensor, addend: torch.Tensor, output: t
 
 @_all_reduce_addend_dep.register_fake
 def _fake_all_reduce_addend_dep(source, addend, output, dependencies, handle):
+    pass
+
+
+@torch.library.custom_op("flare::pcie_all_reduce_live_rows", mutates_args=("output",))
+def _all_reduce_live_rows(source: torch.Tensor, output: torch.Tensor,
+                          live_rows: torch.Tensor, handle: int) -> None:
+    owner = _OWNERS[handle]
+    owner.runtime.all_reduce(source, out=output, live_rows=live_rows, plan=owner.plan)
+
+
+@_all_reduce_live_rows.register_fake
+def _fake_all_reduce_live_rows(source, output, live_rows, handle):
+    pass
+
+
+@torch.library.custom_op("flare::pcie_all_reduce_live_rows_dep", mutates_args=("output",))
+def _all_reduce_live_rows_dep(source: torch.Tensor, output: torch.Tensor,
+                              live_rows: torch.Tensor, dependencies: list[torch.Tensor], handle: int) -> None:
+    owner = _OWNERS[handle]
+    owner.runtime.all_reduce(source, out=output, live_rows=live_rows, plan=owner.plan)
+
+
+@_all_reduce_live_rows_dep.register_fake
+def _fake_all_reduce_live_rows_dep(source, output, live_rows, dependencies, handle):
+    pass
+
+
+@torch.library.custom_op("flare::pcie_all_reduce_addend_live_rows", mutates_args=("output",))
+def _all_reduce_addend_live_rows(source: torch.Tensor, addend: torch.Tensor, output: torch.Tensor,
+                                 live_rows: torch.Tensor, handle: int) -> None:
+    owner = _OWNERS[handle]
+    owner.runtime.all_reduce(source, out=output, addend=addend, live_rows=live_rows, plan=owner.plan)
+
+
+@_all_reduce_addend_live_rows.register_fake
+def _fake_all_reduce_addend_live_rows(source, addend, output, live_rows, handle):
+    pass
+
+
+@torch.library.custom_op("flare::pcie_all_reduce_addend_live_rows_dep", mutates_args=("output",))
+def _all_reduce_addend_live_rows_dep(source: torch.Tensor, addend: torch.Tensor, output: torch.Tensor,
+                                     live_rows: torch.Tensor, dependencies: list[torch.Tensor], handle: int) -> None:
+    owner = _OWNERS[handle]
+    owner.runtime.all_reduce(source, out=output, addend=addend, live_rows=live_rows, plan=owner.plan)
+
+
+@_all_reduce_addend_live_rows_dep.register_fake
+def _fake_all_reduce_addend_live_rows_dep(source, addend, output, live_rows, dependencies, handle):
     pass
 
 
@@ -378,15 +610,20 @@ class ConcurrentAllReduce:
         self.reduce.functional(session=session)
         return self
 
-    def start(self, source, output=None, *, dependencies=()):
+    def start(self, source, output=None, *, dependencies=(), own_source=False, anchors=()):
         if output is None:
             output = self.reduce.output
         if output is None:
             shape, stride, dtype = self.reduce.output_layout
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
-        send = source.clone() if self.reduce.concurrent_input is None else source
+        if self.reduce.concurrent_input is not None or (own_source and self.reduce.output is None):
+            send = source
+        else:
+            send = source.clone()
         deps = list(dependencies)
         _start_all_reduce(send, output, deps, self.reduce.handle, self.stream_handle)
+        for anchor in anchors:
+            order_barrier(anchor, [output])
         return PendingAllReduce(send, output, deps)
 
     def finish(self, pending, dependency):
@@ -435,7 +672,7 @@ class ConcurrentChunkedAllReduce:
         self.output_layout = ((self.rows, *shape[1:]), stride, dtype)
         return self
 
-    def start(self, source, output=None, *, dependencies=()):
+    def start(self, source, output=None, *, dependencies=(), anchors=()):
         if source.shape[0] != self.rows:
             raise ValueError(f"source has {source.shape[0]} rows, expected {self.rows}")
         if output is None:
@@ -451,12 +688,30 @@ class ConcurrentChunkedAllReduce:
             chunk_deps = deps if prev is None else [*deps, prev]
             _start_all_reduce(send[begin:end], output[begin:end], chunk_deps, part.reduce.handle, part.stream_handle)
             prev = output[begin:end]
-        join_deps = deps if prev is None else [*deps, prev]
+        assert prev is not None
+        for anchor in anchors:
+            order_barrier(anchor, [prev])
+        join_deps = [*deps, prev]
         return PendingAllReduce(send, output, join_deps)
 
     def finish(self, pending, dependency):
         _join_all_reduce(pending.source, pending.output, pending.dependencies, dependency, self.stream_handle)
         return pending.output
+
+
+def _validate_live_rows_tensor(live_rows, device: torch.device, owner_name: str) -> None:
+    """Validate static trace-time metadata for a dynamic ``live_rows`` tensor (no host sync)."""
+    if live_rows is None:
+        raise ValueError(f"{owner_name} prepared with dynamic live_rows requires live_rows")
+    if (
+        not isinstance(live_rows, torch.Tensor)
+        or live_rows.dtype is not torch.int32
+        or live_rows.device != device
+        or live_rows.numel() != 1
+    ):
+        raise ValueError(
+            f"{owner_name} requires live_rows to be a 1-element int32 tensor on {device}"
+        )
 
 
 class PreparedAllReduce:
@@ -468,12 +723,14 @@ class PreparedAllReduce:
     runtime until every rank has drained native replay.
     """
 
-    def __init__(self, source, output, *, runtime, session, coordinator, name, has_addend=False):
+    def __init__(self, source, output, *, runtime, session, coordinator, name,
+                 has_addend=False, has_live_rows=False):
         import torch.distributed as dist
         from b12x.comm import pcie
 
         self.runtime, self.output = runtime, output
         self.fused_addend = False
+        self.dynamic_live_rows = False
         self.concurrent_input = None
         # Traced forwards test this flag, never the runtime: compile workers see a runtime that
         # owns RDMA or IPC resources only as a placeholder.
@@ -504,7 +761,7 @@ class PreparedAllReduce:
                     return PreparedCall(
                         run=lambda: state.all_reduce(source, out=output, addend=zero_addend),
                         output=output,
-                        owners=(runtime, zero_addend),
+                        owners=(runtime,),
                     )
                 return PreparedCall(run=lambda: state.all_reduce(source, out=output), output=output,
                                     owners=(runtime,))
@@ -535,12 +792,26 @@ class PreparedAllReduce:
                     and pcie.channel_has_eager_ptrs(channel)):
                 plan_options["has_addend"] = True
                 self.fused_addend = True
+            eager_bytes = getattr(channel, "eager_buffer_bytes", None)
+            if has_live_rows and not _accepts_keyword(getattr(runtime, "plan", None), "has_live_rows"):
+                raise RuntimeError(
+                    "has_live_rows=True requires b12x PCIe oneshot runtime.plan(has_live_rows=...) "
+                    "support (flashinfer#341)"
+                )
+            if (has_live_rows and source.ndim >= 2
+                    and pcie.channel_has_eager_ptrs(channel)
+                    and (eager_bytes is None or source.numel() * source.element_size() <= eager_bytes)):
+                plan_options["has_live_rows"] = True
+                self.dynamic_live_rows = True
             self.plan = runtime.plan(source, out=output, **plan_options)
             group = runtime.exchange_group
             fused_addend = self.fused_addend
+            dynamic_live_rows = self.dynamic_live_rows
             zero_scope = _zero_addend_scope(session, runtime)
             if fused_addend:
                 _register_zero_addend(zero_scope, source)
+            if dynamic_live_rows:
+                _ensure_priming_finalizer(zero_scope)
 
             def prepare(state):
                 zero_addend = _shared_zero_addend(zero_scope, source) if fused_addend else None
@@ -553,15 +824,23 @@ class PreparedAllReduce:
                             run=call.run,
                             output=call.output,
                             capture_safe=call.capture_safe,
-                            owners=(*call.owners, runtime, zero_addend),
+                            owners=(*call.owners, runtime),
                         )
                     return pcie.twoshot_prepared_call(state, payload=source, out=output)
                 state.bind_input(source)
+                if dynamic_live_rows:
+                    prime_live = _shared_prime_live(zero_scope, source.shape[0], source.device)
+                    return PreparedCall(
+                        run=((lambda: state.run_plain(source, output, addend=zero_addend, live_rows=prime_live))
+                             if zero_addend is not None else (lambda: state.run_plain(source, output, live_rows=prime_live))),
+                        output=output,
+                        owners=(runtime,),
+                    )
                 return PreparedCall(
                     run=((lambda: state.run_plain(source, output, addend=zero_addend))
                          if zero_addend is not None else (lambda: state.run_plain(source, output))),
                     output=output,
-                    owners=(runtime,) if zero_addend is None else (runtime, zero_addend),
+                    owners=(runtime,),
                 )
 
         ranks = tuple(dist.get_process_group_ranks(group))
@@ -578,7 +857,7 @@ class PreparedAllReduce:
             self.output = None
         return self
 
-    def __call__(self, source, output=None, *, dependencies=(), addend=None):
+    def __call__(self, source, output=None, *, dependencies=(), addend=None, live_rows=None):
         if output is None:
             output = self.output
         if output is None:
@@ -589,6 +868,21 @@ class PreparedAllReduce:
                 torch.add(source, addend, out=output)
             else:
                 output.copy_(source)
+        elif self.dynamic_live_rows:
+            _validate_live_rows_tensor(live_rows, source.device, "PreparedAllReduce")
+            if addend is not None and self.fused_addend:
+                if dependencies:
+                    _all_reduce_addend_live_rows_dep(
+                        source, addend, output, live_rows, list(dependencies), self.handle)
+                else:
+                    _all_reduce_addend_live_rows(source, addend, output, live_rows, self.handle)
+            else:
+                if addend is not None:
+                    source = source + addend
+                if dependencies:
+                    _all_reduce_live_rows_dep(source, output, live_rows, list(dependencies), self.handle)
+                else:
+                    _all_reduce_live_rows(source, output, live_rows, self.handle)
         elif addend is not None and self.fused_addend:
             if dependencies:
                 _all_reduce_addend_dep(source, addend, output, list(dependencies), self.handle)
@@ -611,6 +905,150 @@ def _dma(runtime):
     return isinstance(runtime, pcie.DmaAllReduce)
 
 
+_ACTIVE_CAPTURE_DEPTH: dict[int, int] = {}
+
+
+def _sm_p2p_all_gather(runtime) -> bool:
+    """True for a single-host zero-DMA SM-P2P PCIe all-gather channel."""
+    from b12x.comm import pcie
+
+    cls = getattr(pcie, "SmP2PAllGather", None) or getattr(pcie, "PCIeSmP2PAllGather", None)
+    if cls is None:
+        mod = sys.modules.get("b12x.comm.pcie.pcie_sm_allgather")
+        cls = None if mod is None else getattr(mod, "PCIeSmP2PAllGather", None)
+    return cls is not None and isinstance(runtime, cls)
+
+
+def _dcp_kv_gather(runtime) -> bool:
+    """True for a single-host SM-P2P DCP selected-KV gather channel."""
+    from b12x.comm import pcie
+
+    cls = getattr(pcie, "DcpKvGather", None) or getattr(pcie, "PCIeDCPKVGather", None)
+    if cls is None:
+        mod = sys.modules.get("b12x.comm.pcie.pcie_dcp_kv_gather")
+        cls = None if mod is None else getattr(mod, "PCIeDCPKVGather", None)
+    return cls is not None and isinstance(runtime, cls)
+
+
+def _dcp_kv_reconstruct(runtime) -> bool:
+    """True for a single-host dynamic SM-P2P DCP KV/index reconstruct channel."""
+    from b12x.comm import pcie
+
+    cls = getattr(pcie, "DcpKvReconstruct", None) or getattr(pcie, "PCIeDCPKVReconstruct", None)
+    if cls is None:
+        mod = sys.modules.get("b12x.comm.pcie.pcie_dcp_kv_reconstruct")
+        cls = None if mod is None else getattr(mod, "PCIeDCPKVReconstruct", None)
+    return cls is not None and isinstance(runtime, cls)
+
+
+def _capture_accepts_stream(cap_fn) -> bool:
+    try:
+        sig = inspect.signature(cap_fn)
+    except (TypeError, ValueError):
+        return False
+    return "stream" in sig.parameters or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+@contextmanager
+def enter_runtime_capture(
+    runtime,
+    stream=None,
+    *,
+    plan=None,
+    accepts_stream: bool | None = None,
+):
+    """Enter ``runtime.capture(...)`` when present, refcounting active capture depth."""
+    cap_fn = getattr(runtime, "capture", None)
+    if not callable(cap_fn):
+        yield runtime
+        return
+    use_stream = _capture_accepts_stream(cap_fn) if accepts_stream is None else bool(accepts_stream)
+    cap_kwargs = {}
+    if use_stream:
+        cap_kwargs["stream"] = stream
+    if plan is not None and _accepts_keyword(cap_fn, "plan"):
+        cap_kwargs["plan"] = plan
+    rt_id = id(runtime)
+    ctx = cap_fn(**cap_kwargs)
+    _ACTIVE_CAPTURE_DEPTH[rt_id] = _ACTIVE_CAPTURE_DEPTH.get(rt_id, 0) + 1
+    try:
+        with ctx:
+            yield runtime
+    finally:
+        depth = _ACTIVE_CAPTURE_DEPTH.get(rt_id, 0) - 1
+        if depth <= 0:
+            _ACTIVE_CAPTURE_DEPTH.pop(rt_id, None)
+        else:
+            _ACTIVE_CAPTURE_DEPTH[rt_id] = depth
+
+
+def _capture_tracked_runtime_classes() -> tuple[type, ...]:
+    from b12x.comm import pcie
+
+    classes: list[type] = []
+    for attr, mod_name, mod_attr in (
+        ("SmP2PAllGather", "b12x.comm.pcie.pcie_sm_allgather", "PCIeSmP2PAllGather"),
+        ("DcpKvReconstruct", "b12x.comm.pcie.pcie_dcp_kv_reconstruct", "PCIeDCPKVReconstruct"),
+        ("DcpKvGather", "b12x.comm.pcie.pcie_dcp_kv_gather", "PCIeDCPKVGather"),
+    ):
+        cls = getattr(pcie, attr, None) or getattr(pcie, mod_attr, None)
+        if cls is None:
+            mod = sys.modules.get(mod_name)
+            cls = None if mod is None else getattr(mod, mod_attr, None)
+        if isinstance(cls, type) and cls not in classes:
+            classes.append(cls)
+    ro_mod = sys.modules.get("hyperflare_recipes.components.row_ownership")
+    if ro_mod is not None:
+        for getter_name in ("_sm_p2p_allgather_cls", "_dcp_kv_reconstruct_cls"):
+            getter = getattr(ro_mod, getter_name, None)
+            cls = getter() if callable(getter) else None
+            if isinstance(cls, type) and cls not in classes:
+                classes.append(cls)
+    return tuple(classes)
+
+
+def _runtime_in_capture_context(runtime) -> bool:
+    """Return True when ``runtime`` is already inside an active channel capture context."""
+    if _ACTIVE_CAPTURE_DEPTH.get(id(runtime), 0) > 0:
+        return True
+    if hasattr(runtime, "_capture_context_depth"):
+        return int(runtime._capture_context_depth) > 0
+    for cls in _capture_tracked_runtime_classes():
+        if isinstance(runtime, cls):
+            raise RuntimeError(
+                f"{cls.__name__} is missing capture-state attribute '_capture_context_depth'; "
+                "cannot safely decide whether to enter runtime.capture()"
+            )
+    return False
+
+
+def _run_sm_p2p_all_gather(runtime, source: torch.Tensor, *, out: torch.Tensor, plan=None) -> None:
+    """Invoke an SM-P2P PCIe all-gather, entering refcounted capture() when recording outside one."""
+    capture = getattr(runtime, "capture", None)
+    call_kwargs = {"out": out} if plan is None else {"out": out, "plan": plan}
+    if (
+        source.is_cuda
+        and torch.cuda.is_current_stream_capturing()
+        and callable(capture)
+        and not _runtime_in_capture_context(runtime)
+    ):
+        with enter_runtime_capture(
+            runtime,
+            stream=torch.cuda.current_stream(source.device),
+            plan=plan,
+        ):
+            runtime.all_gather_to_dst(source, **call_kwargs)
+    else:
+        runtime.all_gather_to_dst(source, **call_kwargs)
+
+
+def _exec_sm_p2p_all_gather(owner, source: torch.Tensor, output: torch.Tensor) -> None:
+    """Invoke a prepared SM-P2P PCIe all-gather, entering capture() when recording outside one."""
+    _run_sm_p2p_all_gather(owner.runtime, source, out=output, plan=owner.plan)
+
+
 def _island_row_shard(runtime):
     """True for a TP16 PCIe island runtime exposing row-shard surfaces."""
     from b12x.comm import pcie
@@ -627,6 +1065,8 @@ def _row_shard_capacity_bytes(runtime):
     """Maximum contiguous message payload supported by one row-shard collective call."""
     if _dma(runtime):
         return runtime.max_bytes
+    if _sm_p2p_all_gather(runtime):
+        return int(runtime.shard_capacity) * int(runtime.world_size)
     if _island_row_shard(runtime):
         return runtime.island_rs_max_bytes
     return runtime.pipe_bytes
@@ -640,7 +1080,7 @@ def row_shard_surfaces(runtime):
         return True
     if not _roce(runtime):
         return False
-    from b12x.comm.roce import PROXY_ABI_VERSION
+    from ignition.components.roce import PROXY_ABI_VERSION
 
     return (PROXY_ABI_VERSION >= 11
             and hasattr(runtime, "should_reduce_scatter") and hasattr(runtime, "should_gather_shards"))
@@ -670,8 +1110,26 @@ def _fake_reduce_scatter_dep(source, output, dependencies, handle):
     pass
 
 
+# `dependencies` is an unread graph-ordering operand that orders preceding writes before the collective.
+@torch.library.custom_op("flare::roce_reduce_scatter_addend", mutates_args=("output",))
+def _reduce_scatter_addend(source: torch.Tensor, addend: torch.Tensor, output: torch.Tensor,
+                           dependencies: list[torch.Tensor], handle: int) -> None:
+    owner = _OWNERS[handle]
+    owner.runtime.reduce_scatter(source, out=output, addend=addend, plan=owner.plan)
+
+
+@_reduce_scatter_addend.register_fake
+def _fake_reduce_scatter_addend(source, addend, output, dependencies, handle):
+    pass
+
+
 def _dma_reduce_scatter_exec(owner, source, output):
-    owner.runtime.reduce_scatter(source, out=output, plan=owner.plan)
+    if owner.piece_slice is None:
+        owner.runtime.reduce_scatter(source, out=output, plan=owner.plan)
+    else:
+        owner.runtime.reduce_scatter(
+            source, out=output, plan=owner.plan, piece_slice=owner.piece_slice,
+        )
 
 
 @torch.library.custom_op("flare::pcie_reduce_scatter", mutates_args=("output",))
@@ -753,7 +1211,7 @@ class ConcurrentReduceScatter:
         self.reduce.functional(session=session)
         return self
 
-    def start(self, source, output=None, *, dependencies=(), clone=True):
+    def start(self, source, output=None, *, dependencies=(), clone=True, anchors=()):
         if output is None:
             output = self.reduce.output
         if output is None:
@@ -762,6 +1220,8 @@ class ConcurrentReduceScatter:
         send = source.clone() if (clone and self.reduce.concurrent_input is None) else source
         deps = list(dependencies)
         _start_reduce_scatter(send, output, deps, self.reduce.handle, self.stream_handle)
+        for anchor in anchors:
+            order_barrier(anchor, [output])
         return PendingReduceScatter(send, output, deps)
 
     def finish(self, pending, dependency):
@@ -777,10 +1237,34 @@ class PreparedReduceScatter:
     the same operation name and enters preparation together.
     """
 
-    def __init__(self, source, output, *, runtime, session, coordinator, name, concurrent=False):
+    def __init__(self, source, output, *, runtime, session, coordinator, name, concurrent=False,
+                 has_addend=False, piece_slice: tuple[int, int] | None = None):
         import torch.distributed as dist
 
+        if piece_slice is not None:
+            if not isinstance(piece_slice, (tuple, list)) or len(piece_slice) != 2:
+                raise ValueError(
+                    f"piece_slice must be a (slice_index, num_slices) pair, got {piece_slice!r}"
+                )
+            slice_index, num_slices = piece_slice
+            if (
+                isinstance(slice_index, bool)
+                or isinstance(num_slices, bool)
+                or not isinstance(slice_index, int)
+                or not isinstance(num_slices, int)
+            ):
+                raise ValueError(
+                    f"piece_slice elements must be integers, got {piece_slice!r}"
+                )
+            if num_slices < 1 or not (0 <= slice_index < num_slices):
+                raise ValueError(
+                    f"piece_slice must satisfy 0 <= slice_index < num_slices, got {piece_slice!r}"
+                )
+            piece_slice = (slice_index, num_slices)
+
         self.runtime, self.output = runtime, output
+        self.fused_addend = False
+        self.piece_slice = piece_slice
         self.dma = False
         self.pcie = False
         self.concurrent_input = None
@@ -788,6 +1272,8 @@ class PreparedReduceScatter:
         # owns RDMA or IPC resources only as a placeholder.
         self.single = runtime is None
         if runtime is None:
+            if piece_slice is not None:
+                raise ValueError("piece_slice requires a PCIe DMA runtime")
             if source.shape != output.shape or source.dtype != output.dtype:
                 raise ValueError("a single-rank reduction copies its source into a matching output")
             self.handle = next(_HANDLES)
@@ -808,10 +1294,20 @@ class PreparedReduceScatter:
             )
             ranks = tuple(dist.get_process_group_ranks(runtime.group))
 
-            def prepare(state):
-                return PreparedCall(run=lambda: state.run_reduce_scatter(source, out=output), output=output,
-                                    owners=(runtime,))
+            if piece_slice is None:
+                def prepare(state):
+                    return PreparedCall(run=lambda: state.run_reduce_scatter(source, out=output), output=output,
+                                        owners=(runtime,))
+            else:
+                def prepare(state):
+                    return PreparedCall(
+                        run=lambda: state.run_reduce_scatter(source, out=output, piece_slice=piece_slice),
+                        output=output,
+                        owners=(runtime,),
+                    )
         elif island:
+            if piece_slice is not None:
+                raise ValueError("piece_slice is only supported for PCIe DMA reduce-scatter")
             from b12x.comm import pcie
 
             plan_kwargs = {"transport": "ce_local"} if concurrent else {}
@@ -821,16 +1317,45 @@ class PreparedReduceScatter:
             def prepare(state):
                 return pcie.owner_prepared_call(state, inp=source, out=output)
         else:
+            if piece_slice is not None:
+                raise ValueError("piece_slice is only supported for PCIe DMA reduce-scatter")
+            self.fused_addend = bool(
+                has_addend and _roce_supports_reduce_scatter_addend(runtime, source)
+            )
             self.plan = _roce_plan(runtime, coordinator, "AllReduce.reduce_scatter")
             ranks = tuple(dist.get_process_group_ranks(runtime.group))
+            fused_addend = self.fused_addend
+            zero_scope = _zero_addend_scope(session, runtime)
+            if fused_addend:
+                _register_zero_addend(zero_scope, source)
 
             def prepare(state):
+                if fused_addend and _accepts_keyword(getattr(state, "reduce_scatter", None), "addend"):
+                    zero_addend = _shared_zero_addend(zero_scope, source)
+                    return PreparedCall(
+                        run=lambda: state.reduce_scatter(source, out=output, addend=zero_addend),
+                        output=output,
+                        owners=(runtime, source, output),
+                    )
                 return PreparedCall(run=lambda: state.reduce_scatter(source, out=output), output=output,
                                     owners=(runtime, source, output))
         declare(session, (self.plan.request(name=name, prepare_call=prepare,
             collective=CollectiveRequirement(key=name, ranks=ranks)),), coordinator=coordinator)
         self.handle = next(_HANDLES)
         _OWNERS[self.handle] = self
+
+    @staticmethod
+    def supports_piece_slice(runtime) -> bool:
+        """True when `runtime` is a PCIe DMA channel whose `reduce_scatter` accepts `piece_slice`."""
+        if runtime is None or not _dma(runtime):
+            return False
+        reduce_scatter = getattr(runtime, "reduce_scatter", None)
+        if not callable(reduce_scatter):
+            return False
+        try:
+            return "piece_slice" in inspect.signature(reduce_scatter).parameters
+        except (TypeError, ValueError):
+            return False
 
     @staticmethod
     def fits(runtime, source, output):
@@ -854,20 +1379,31 @@ class PreparedReduceScatter:
             self.output = None
         return self
 
-    def __call__(self, source, output=None, *, dependencies=()):
+    def __call__(self, source, output=None, *, addend=None, dependencies=()):
+        if addend is not None:
+            _validate_reduce_scatter_addend(source, addend)
         if output is None:
             output = self.output
         if output is None:
             shape, stride, dtype = self.output_layout
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
         if self.single:
-            output.copy_(source)
+            if addend is not None:
+                torch.add(source, addend, out=output)
+            else:
+                output.copy_(source)
+        elif addend is not None and self.fused_addend:
+            _reduce_scatter_addend(source, addend, output, list(dependencies), self.handle)
         elif self.pcie:
+            if addend is not None:
+                source = source + addend
             if dependencies:
                 _pcie_reduce_scatter_dep(source, output, list(dependencies), self.handle)
             else:
                 _pcie_reduce_scatter(source, output, self.handle)
         else:
+            if addend is not None:
+                source = source + addend
             if dependencies:
                 _reduce_scatter_dep(source, output, list(dependencies), self.handle)
             else:
@@ -900,9 +1436,11 @@ def _fake_gather_shards_dep(source, output, dependencies, handle):
 
 
 def _dma_gather_shards_exec(owner, source, output):
-    owner.runtime.all_gather(
-        source, out=output.view(owner.runtime.world_size, *source.shape), plan=owner.plan
-    )
+    out_view = output.view(owner.runtime.world_size, *source.shape)
+    if owner.sm_p2p:
+        _exec_sm_p2p_all_gather(owner, source, out_view)
+    else:
+        owner.runtime.all_gather(source, out=out_view, plan=owner.plan)
 
 
 @torch.library.custom_op("flare::pcie_gather_shards", mutates_args=("output",))
@@ -1026,6 +1564,7 @@ class PreparedGatherShards:
 
         self.runtime, self.output = runtime, output
         self.dma = False
+        self.sm_p2p = False
         self.pcie = False
         self.roce = False
         self.concurrent_input = None
@@ -1042,8 +1581,9 @@ class PreparedGatherShards:
             raise ValueError("shard gathers require contiguous BF16 16-byte packs gathering into"
                              " the runtime's capacity")
         self.dma = _dma(runtime)
+        self.sm_p2p = _sm_p2p_all_gather(runtime)
         island = _island_row_shard(runtime)
-        self.pcie = self.dma or island
+        self.pcie = self.dma or self.sm_p2p or island
         self.roce = _roce(runtime)
         if self.dma:
             from b12x.comm import pcie
@@ -1058,6 +1598,25 @@ class PreparedGatherShards:
                 return PreparedCall(
                     run=lambda: state.run_all_gather(source, out=output.view(runtime.world_size, *source.shape)),
                     output=output, owners=(runtime,),
+                )
+        elif self.sm_p2p:
+            from b12x.comm import pcie
+
+            out_view = output.view(runtime.world_size, *source.shape)
+            self.plan = pcie.owner_plan(
+                pcie.owner_query_from_runtime(runtime, call={"inp": source, "out": out_view}),
+                runtime=runtime,
+            )
+            ranks = pcie.owner_collective(runtime, key=name).ranks
+
+            def prepare(state):
+                call = pcie.owner_prepared_call(state, inp=source, out=out_view)
+                return PreparedCall(
+                    run=call.run,
+                    output=output,
+                    capture_safe=call.capture_safe,
+                    capture_context=call.capture_context,
+                    owners=call.owners,
                 )
         elif island:
             from b12x.comm import pcie
@@ -1090,11 +1649,13 @@ class PreparedGatherShards:
     @staticmethod
     def fits(runtime, source, output):
         """True when this runtime gathers `source`'s shard rows into every rank's `output`."""
-        if runtime is None or not row_shard_surfaces(runtime) or source.ndim < 1:
+        sm_p2p = _sm_p2p_all_gather(runtime)
+        if runtime is None or (not sm_p2p and not row_shard_surfaces(runtime)) or source.ndim < 1:
             return False
         rows, world = source.shape[0], runtime.world_size
         row_bytes = source.numel() // max(rows, 1) * source.element_size()
-        accepts = (runtime.should_all_gather(source) if (_dma(runtime) or _island_row_shard(runtime))
+        accepts = (runtime.should_all_gather(source)
+                   if (_dma(runtime) or sm_p2p or _island_row_shard(runtime))
                    else runtime.should_gather_shards(source))
         return (tuple(output.shape) == (rows * world, *source.shape[1:])
                 and source.dtype is torch.bfloat16 and output.dtype is source.dtype
@@ -1166,7 +1727,8 @@ class PreparedChunkedGatherShards:
     @staticmethod
     def fits(runtime, source, output):
         """True when this runtime gathers `source`'s shards into `output` in whole shard-row chunks."""
-        if runtime is None or not row_shard_surfaces(runtime) or source.ndim < 1 or not source.shape[0]:
+        if (runtime is None or (not _sm_p2p_all_gather(runtime) and not row_shard_surfaces(runtime))
+                or source.ndim < 1 or not source.shape[0]):
             return False
         world = runtime.world_size
         # One shard row per rank is the smallest chunk, so its eligibility covers every larger chunk.
@@ -1345,7 +1907,7 @@ class _ConcurrentAllToAll:
         self.all_to_all.functional(session=session)
         return self
 
-    def start(self, source, output=None, *, dependencies=(), clone=True):
+    def start(self, source, output=None, *, dependencies=(), clone=True, anchors=()):
         if output is None:
             output = self.all_to_all.output
         if output is None:
@@ -1354,6 +1916,8 @@ class _ConcurrentAllToAll:
         send = source.clone() if (clone and self.all_to_all.concurrent_input is None) else source
         deps = list(dependencies)
         self._launch_start(send, output, deps)
+        for anchor in anchors:
+            order_barrier(anchor, [output])
         return self._pending_cls(send, output, deps)
 
     def finish(self, pending, dependency):
@@ -1596,7 +2160,7 @@ class PreparedChunkedAllReduce:
     for decode can also reduce prefill activations; the chunks run in order on one stream.
     """
 
-    def __init__(self, source, output, *, runtime, session, coordinator, name, has_addend=False):
+    def __init__(self, source, output, *, runtime, session, coordinator, name, has_addend=False, has_live_rows=False):
         rows = source.shape[0]
         step = rows
         if runtime is not None and _roce(runtime):
@@ -1609,9 +2173,21 @@ class PreparedChunkedAllReduce:
 
             if isinstance(runtime, pcie.DmaAllReduce):
                 row_bytes = source[0].numel() * source.element_size()
-                step = min(rows, runtime.max_bytes // row_bytes)
+                ar_max = getattr(runtime, "all_reduce_max_bytes", None)
+                ar_max_bytes = runtime.max_bytes if ar_max is None else ar_max
+                if ar_max_bytes <= 0:
+                    raise ValueError(
+                        f"DmaAllReduce runtime does not support all_reduce (all_reduce_max_bytes={ar_max_bytes})"
+                    )
+                step = min(rows, ar_max_bytes // row_bytes)
+                if step < 1:
+                    raise ValueError(
+                        f"one reduction row ({row_bytes} bytes) exceeds DmaAllReduce all_reduce capacity ({ar_max_bytes} bytes)"
+                    )
                 while step > 1 and not runtime.should_allreduce(source[:step]):
                     step -= 1
+                if not runtime.should_allreduce(source[:step]):
+                    raise ValueError("DmaAllReduce runtime rejected even a single reduction row")
             else:
                 # One-shot pools answer through their stream channel; hierarchical runtimes directly.
                 accepts = (runtime.for_stream().should_allreduce
@@ -1622,9 +2198,10 @@ class PreparedChunkedAllReduce:
         self.bounds = [(start, min(start + step, rows)) for start in range(0, rows, step)]
         self.parts = [PreparedAllReduce(source[begin:end], output[begin:end], runtime=runtime, session=session,
                                         coordinator=coordinator, name=name if len(self.bounds) == 1 else f"{name}.{index}",
-                                        has_addend=has_addend)
+                                        has_addend=has_addend, has_live_rows=has_live_rows)
                       for index, (begin, end) in enumerate(self.bounds)]
         self.fused_addend = all(part.fused_addend for part in self.parts)
+        self.dynamic_live_rows = any(getattr(part, "dynamic_live_rows", False) for part in self.parts)
         self.output = output
 
     def functional(self, *, session):
@@ -1636,7 +2213,7 @@ class PreparedChunkedAllReduce:
                 part.functional(session=session)
         return self
 
-    def __call__(self, source, output=None, *, parts=None, dependencies=(), addend=None):
+    def __call__(self, source, output=None, *, parts=None, dependencies=(), addend=None, live_rows=None):
         if parts is None:
             start_part, end_part = 0, len(self.parts)
         else:
@@ -1655,20 +2232,31 @@ class PreparedChunkedAllReduce:
             else:
                 shape, stride, dtype = self.output_layout
                 output = torch.empty_strided((rows, *shape[1:]), stride, dtype=dtype, device=source.device)
+        if any(
+            getattr(self.parts[idx], "dynamic_live_rows", False)
+            for idx in range(start_part, end_part)
+        ):
+            _validate_live_rows_tensor(live_rows, source.device, "PreparedChunkedAllReduce")
         prev = None
         for idx in range(start_part, end_part):
             begin, end = self.bounds[idx]
             lo, hi = begin - base, end - base
             deps = dependencies if prev is None else (*dependencies, prev)
-            part_addend = None if addend is None else addend[lo:hi]
-            if deps and part_addend is not None:
-                self.parts[idx](source[lo:hi], output[lo:hi], dependencies=deps, addend=part_addend)
-            elif deps:
-                self.parts[idx](source[lo:hi], output[lo:hi], dependencies=deps)
-            elif part_addend is not None:
-                self.parts[idx](source[lo:hi], output[lo:hi], addend=part_addend)
-            else:
-                self.parts[idx](source[lo:hi], output[lo:hi])
+            part = self.parts[idx]
+            part_kw = {}
+            if deps:
+                part_kw["dependencies"] = deps
+            if addend is not None:
+                part_kw["addend"] = addend[lo:hi]
+            if getattr(part, "dynamic_live_rows", False):
+                part_rows = end - begin
+                part_live = (
+                    live_rows.clamp(0, part_rows)
+                    if begin == 0
+                    else (live_rows - begin).clamp(0, part_rows)
+                )
+                part_kw["live_rows"] = part_live
+            part(source[lo:hi], output[lo:hi], **part_kw)
             prev = output[lo:hi]
         return output
 
@@ -1847,6 +2435,9 @@ def _gather_columns(source, output, handle, gate=None):
     if owner.dma:
         runtime.all_gather(source, out=output, plan=owner.plan)
         return
+    if owner.sm_p2p:
+        _exec_sm_p2p_all_gather(owner, source, output)
+        return
     source, output = _gather_transport_view(source), _gather_transport_view(output)
     kwargs = {} if gate is None else {"gate": gate}
     if owner.roce:
@@ -1947,13 +2538,15 @@ class ConcurrentAllGather:
         self.gather.functional(session=session)
         return self
 
-    def start(self, source, *, dependencies=()):
+    def start(self, source, *, dependencies=(), anchors=()):
         output = self.gather.output
         if output is None:
             shape, stride, dtype = self.gather.output_layout
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
         dependencies = [*self.gather.dependencies, *dependencies]
         _start_all_gather(source, output, dependencies, self.gather.handle, self.stream_handle)
+        for anchor in anchors:
+            order_barrier(anchor, [output])
         return PendingAllGather(source, output, dependencies)
 
     def finish(self, pending, dependency):
@@ -2128,6 +2721,7 @@ class PreparedAllGather:
         self.gated = False
         self.roce = False
         self.dma = False
+        self.sm_p2p = False
         self.concurrent_input = None
         # Traced forwards test this flag, never the runtime: compile workers see a runtime that
         # owns RDMA or IPC resources only as a placeholder.
@@ -2154,6 +2748,26 @@ class PreparedAllGather:
                     run=lambda: state.run_all_gather(source, out=output),
                     output=output, owners=(runtime,)),
                 collective=CollectiveRequirement(key=name, ranks=ranks)),), coordinator=coordinator)
+            self.handle = next(_HANDLES)
+            _OWNERS[self.handle] = self
+            return
+        self.sm_p2p = _sm_p2p_all_gather(runtime)
+        if self.sm_p2p:
+            if has_gate:
+                raise ValueError("SM-P2P all-gather does not support gated gathers")
+            if (not runtime.should_all_gather(source)
+                    or tuple(output.shape) != (runtime.world_size, *source.shape)
+                    or output.dtype != source.dtype or output.device != source.device
+                    or not output.is_contiguous()):
+                raise ValueError("SM-P2P all-gather requires contiguous aligned input within shard capacity "
+                                 "and matching [world, *source] output")
+            self.plan = pcie.owner_plan(
+                pcie.owner_query_from_runtime(runtime, call={"inp": source, "out": output}),
+                runtime=runtime,
+            )
+            declare(session, (self.plan.request(name=name,
+                prepare_call=lambda state: pcie.owner_prepared_call(state, inp=source, out=output),
+                collective=pcie.owner_collective(runtime, key=name)),), coordinator=coordinator)
             self.handle = next(_HANDLES)
             _OWNERS[self.handle] = self
             return
@@ -2398,7 +3012,11 @@ def _exec_ordered_gather(owner, source: torch.Tensor, output: torch.Tensor,
     elif g.pcie:
         if col_row_bytes:
             raise ValueError("2D col_row_bytes gather is only supported on RoCE runtimes")
-        g.runtime.all_gather(src, out=dst.view(g.runtime.world_size, *src.shape), plan=g.plan)
+        out_view = dst.view(g.runtime.world_size, *src.shape)
+        if getattr(g, "sm_p2p", False):
+            _exec_sm_p2p_all_gather(g, src, out_view)
+        else:
+            g.runtime.all_gather(src, out=out_view, plan=g.plan)
     elif col_row_bytes:
         g.runtime.gather_shards(src, out=dst, plan=g.plan, col_row_bytes=col_row_bytes)
     else:
@@ -2454,6 +3072,23 @@ def _fake_ordered_reduce_scatter(source, output, channel_token, dependencies, ha
     pass
 
 
+@torch.library.custom_op("flare::ordered_reduce_scatter_addend", mutates_args=("output", "channel_token"))
+def ordered_reduce_scatter_addend(source: torch.Tensor, addend: torch.Tensor, output: torch.Tensor,
+                                  channel_token: torch.Tensor, dependencies: list[torch.Tensor], handle: int) -> None:
+    op = _OWNERS[handle]
+    if op.single:
+        torch.add(source, addend, out=output)
+    elif getattr(op, "fused_addend", False):
+        op.runtime.reduce_scatter(source, out=output, addend=addend, plan=op.plan)
+    else:
+        raise ValueError("ordered_reduce_scatter_addend requires fused_addend or a single-rank op")
+
+
+@ordered_reduce_scatter_addend.register_fake
+def _fake_ordered_reduce_scatter_addend(source, addend, output, channel_token, dependencies, handle):
+    pass
+
+
 @torch.library.custom_op("flare::dma_gather_enqueue", mutates_args=("output", "channel_token"))
 def dma_gather_enqueue(source: torch.Tensor, output: torch.Tensor, channel_token: torch.Tensor,
                        dependencies: list[torch.Tensor], row_start: int, row_end: int,
@@ -2503,6 +3138,34 @@ def _fake_dma_reduce_enqueue(source, output, channel_token, dependencies, handle
     pass
 
 
+@torch.library.custom_op("flare::dma_reduce_addend_enqueue", mutates_args=("output", "channel_token"))
+def dma_reduce_addend_enqueue(source: torch.Tensor, addend: torch.Tensor, output: torch.Tensor,
+                              channel_token: torch.Tensor, dependencies: list[torch.Tensor],
+                              handle: int, stream: int, handoff_ev: int, done_ev: int) -> None:
+    main = torch.cuda.current_stream(source.device)
+    aux = torch.cuda.ExternalStream(stream, device=source.device)
+    if handoff_ev >= 0:
+        ev = _EVENTS[handoff_ev].get()
+        ev.record(main)
+        aux.wait_event(ev)
+    op = _OWNERS[handle]
+    with torch.cuda.stream(aux):
+        if op.single:
+            torch.add(source, addend, out=output)
+        elif getattr(op, "fused_addend", False):
+            op.runtime.reduce_scatter(source, out=output, addend=addend, plan=op.plan)
+        else:
+            raise ValueError("dma_reduce_addend_enqueue requires fused_addend or a single-rank op")
+        if done_ev >= 0:
+            _EVENTS[done_ev].get().record(aux)
+
+
+@dma_reduce_addend_enqueue.register_fake
+def _fake_dma_reduce_addend_enqueue(source, addend, output, channel_token, dependencies, handle,
+                                    stream, handoff_ev, done_ev):
+    pass
+
+
 class AsyncOrderedCollective:
     """Ordered asynchronous gather or reduce-scatter on an auxiliary CUDA stream.
 
@@ -2522,22 +3185,38 @@ class AsyncOrderedCollective:
         self.op.functional(session=session)
         return self
 
-    def start(self, source: torch.Tensor, channel_token: torch.Tensor, *, dependencies=()):
+    def start(self, source: torch.Tensor, channel_token: torch.Tensor, *, dependencies=(), addend=None):
         if getattr(self.op, "output", None) is not None:
             output = self.op.output
         else:
             shape, stride, dtype = self.op.output_layout
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
-        deps = [source, *dependencies]
         if self.kind == "gather":
+            if addend is not None:
+                raise ValueError("AsyncOrderedCollective gather does not accept an addend")
+            deps = [source, *dependencies]
             dma_gather_enqueue(source, output, channel_token, deps, 0, -1, self.op.handle,
                                self.stream_handle, self.handoff_ev.handle, self.done_ev.handle, 0)
-        else:
-            dma_reduce_enqueue(source, output, channel_token, deps, self.op.handle,
-                               self.stream_handle, self.handoff_ev.handle, self.done_ev.handle)
+            return (source, output)
+        if addend is not None:
+            _validate_reduce_scatter_addend(source, addend)
+            if self.op.single or getattr(self.op, "fused_addend", False):
+                deps = [source, addend, *dependencies]
+                dma_reduce_addend_enqueue(source, addend, output, channel_token, deps, self.op.handle,
+                                          self.stream_handle, self.handoff_ev.handle, self.done_ev.handle)
+                return (source, addend, output)
+            source = source + addend
+        deps = [source, *dependencies]
+        dma_reduce_enqueue(source, output, channel_token, deps, self.op.handle,
+                           self.stream_handle, self.handoff_ev.handle, self.done_ev.handle)
         return (source, output)
 
     def finish(self, pending, dependency):
+        extra = list(dependency) if isinstance(dependency, (tuple, list)) else [dependency]
+        if len(pending) == 3:
+            source, addend, output = pending
+            stream_event_wait([output], [source, addend, *extra], self.done_ev.handle)
+            return output
         source, output = pending
-        stream_event_wait([output], [source, dependency], self.done_ev.handle)
+        stream_event_wait([output], [source, *extra], self.done_ev.handle)
         return output

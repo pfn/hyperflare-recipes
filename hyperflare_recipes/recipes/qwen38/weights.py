@@ -17,7 +17,7 @@ from ignition.preparation.persistent import persistent_empty, persistent_zeros
 
 from hyperflare_recipes.components.gated_delta import QKVZBA_ROW_ALIGNMENT
 from hyperflare_recipes.components.parallel import TensorParallelShard
-from hyperflare_recipes.components.weights import DirectWeightLoader, _aligned_range
+from hyperflare_recipes.components.weights import DirectWeightLoader, _aligned_range, retained_storage_context
 from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointManifest, qwen38_quantized_layers
 from .checkpoint_schema import TEXT_PREFIX
 from .geometry import QWEN38_GEOMETRY, QwenGeometry
@@ -100,10 +100,11 @@ def allocate_expert_scale_scratch(
     if device.type != "cuda":
         raise ValueError("expert scale scratch requires a CUDA device")
     (w13_rows, w13_cols), (w2_rows, w2_cols) = geometry.expert_scale_scratch_shapes(shard.world_size)
-    return (
-        torch.empty((expert_count, w13_rows, w13_cols), dtype=torch.float8_e4m3fn, device=device),
-        torch.empty((expert_count, w2_rows, w2_cols), dtype=torch.float8_e4m3fn, device=device),
-    )
+    with retained_storage_context():
+        return (
+            torch.empty((expert_count, w13_rows, w13_cols), dtype=torch.float8_e4m3fn, device=device),
+            torch.empty((expert_count, w2_rows, w2_cols), dtype=torch.float8_e4m3fn, device=device),
+        )
 
 
 def _require_equal_fc1_global_scales(
@@ -200,6 +201,11 @@ def _expert_scale_vectors(
     return vectors
 
 
+def excluded_weight_components(*, language_model_only: bool = False) -> tuple[str, ...]:
+    """Return manifest components omitted from GPU decoder weight loading."""
+    return ("mtp", "ple_tables", "vision") if language_model_only else ("mtp", "ple_tables")
+
+
 class QwenWeightLoader(DirectWeightLoader):
     """Direct checkpoint transfers and explicit, bounded b12x weight preparation.
 
@@ -209,14 +215,27 @@ class QwenWeightLoader(DirectWeightLoader):
     layer of GPU staging for partitioning and native-layout preparation.
     """
 
+    # Class defaults preserved for lightweight test subclasses that bypass __init__.
+    online_mxfp8: bool = False
+    language_model_only: bool = False
+    moe_prefill_activation: str | None = None
+
     def __init__(self, *args, shard=TensorParallelShard(0, 1), force_moe_decode_a16=False,
-                 expert_scale_compression=None, **kwargs):
+                 moe_prefill_activation=None,
+                 expert_scale_compression=None, online_mxfp8=False, language_model_only=False, **kwargs):
         super().__init__(*args, **kwargs)
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("Qwen expert scale compression must be None or 'csf'")
+        if moe_prefill_activation not in (None, "a4", "a4-2term", "a16"):
+            raise ValueError("moe_prefill_activation must be None, 'a4', 'a4-2term', or 'a16'")
+        if moe_prefill_activation is not None and not force_moe_decode_a16:
+            raise ValueError("moe_prefill_activation requires force_moe_decode_a16")
         self.shard = shard
         self.force_moe_decode_a16 = force_moe_decode_a16
+        self.moe_prefill_activation = moe_prefill_activation
         self.expert_scale_compression = expert_scale_compression
+        self.online_mxfp8 = bool(online_mxfp8)
+        self.language_model_only = bool(language_model_only)
         self.geometry = getattr(self.manifest, "geometry", QWEN38_GEOMETRY)
 
     @cached_property
@@ -228,9 +247,10 @@ class QwenWeightLoader(DirectWeightLoader):
         return qwen38_quantized_layers(raw, self.geometry)
 
     def _selected_names(self):
+        excluded = excluded_weight_components(language_model_only=self.language_model_only)
         return {
             name for name, tensor in self.manifest.tensors.items()
-            if tensor.component not in ("mtp", "ple_tables")
+            if tensor.component not in excluded
             and (self.prefixes is None or name.startswith(self.prefixes))
         }
 
@@ -337,6 +357,47 @@ class QwenWeightLoader(DirectWeightLoader):
                 ),
                 "out_proj": self.load_linear(f"{prefix}.out_proj", columns=value),
             }
+        if (
+            self.online_mxfp8
+            and pack_ba
+            and all(self.linear_format(part) == "mxfp8" for part in qkvz_parts)
+            and all(self.linear_format(part) == "bfloat16" for part in ba_parts)
+        ):
+            import torch
+            from b12x.gemm.blockscaled import pack_weight
+            from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
+            from ignition.preparation.persistent import persistent_cat, persistent_empty
+
+            qkvz = self.load_linear_group(qkvz_parts, row_ranges=(*qkv, value), temporary=True)
+            ba_bf16 = self.load_linear_group(ba_parts, row_ranges=(heads, heads), temporary=True)
+            if not bool(torch.isfinite(ba_bf16).all()):
+                raise ValueError(f"{prefix}.in_proj_ba contains nonfinite BF16 weights")
+            ba_mx = quantize_mxfp8_rows_torch(ba_bf16)
+            qkvz_vals = qkvz.weight.values
+            qkvz_scales = qkvz.weight.scale_rows.view(torch.uint8).reshape(qkvz_vals.shape[0], -1)
+            ba_scales = ba_mx.scale_rows.view(torch.uint8).reshape(ba_bf16.shape[0], -1)
+            total_rows = qkvz_vals.shape[0] + ba_mx.values.shape[0]
+            pad_rows = (-total_rows) % QKVZBA_ROW_ALIGNMENT
+            if pad_rows:
+                val_pad = torch.zeros(
+                    (pad_rows, qkvz_vals.shape[1]), dtype=qkvz_vals.dtype, device=qkvz_vals.device,
+                )
+                scale_pad = torch.full(
+                    (pad_rows, qkvz_scales.shape[1]), 127, dtype=torch.uint8, device=qkvz_scales.device,
+                )
+                values = persistent_cat((qkvz_vals, ba_mx.values, val_pad), dim=0)
+                scales = persistent_cat((qkvz_scales, ba_scales, scale_pad), dim=0)
+                del val_pad, scale_pad
+            else:
+                values = persistent_cat((qkvz_vals, ba_mx.values), dim=0)
+                scales = persistent_cat((qkvz_scales, ba_scales), dim=0)
+            del qkvz, ba_bf16, ba_mx, qkvz_vals, qkvz_scales, ba_scales
+            packed = pack_weight(values, scales, recipe="mxfp8", allocate=persistent_empty)
+            del values, scales
+            return {
+                "in_proj_qkvzba": packed,
+                "out_proj": self.load_linear(f"{prefix}.out_proj", columns=value),
+            }
         result = {
             "in_proj_qkvz": self.load_linear_group(qkvz_parts, row_ranges=(*qkv, value)),
             "in_proj_ba": self.load_linear_group(ba_parts, row_ranges=(heads, heads)),
@@ -363,14 +424,21 @@ class QwenWeightLoader(DirectWeightLoader):
         return result
 
     def load_qsa_projections(self, prefix: str) -> dict[str, Weight]:
+        from hyperflare_recipes.components.weights import quantize_bf16_linear_as_mxfp8
+
         g = self.geometry
         kv = tuple(head * g.head_dim for head in self.shard.replicated_partition(g.num_key_value_heads))
+        indexer_prefix = f"{prefix}.indexer.index_qk_proj"
         out = {
             "qkv_proj": self.load_linear_group(
                 tuple(f"{prefix}.{name}" for name in ("q_proj", "k_proj", "v_proj")),
                 row_ranges=(self.shard.partition(g.qsa_q_proj_width), kv, kv)),
             "o_proj": self.load_linear(f"{prefix}.o_proj", columns=self.shard.partition(g.qsa_o_proj_width)),
-            "indexer.index_qk_proj": self.load_linear(f"{prefix}.indexer.index_qk_proj"),
+            "indexer.index_qk_proj": (
+                quantize_bf16_linear_as_mxfp8(self.load_linear(indexer_prefix, temporary=True))
+                if self.online_mxfp8 and self.linear_format(indexer_prefix) == "bfloat16"
+                else self.load_linear(indexer_prefix)
+            ),
         }
         k_scale_name = f"{prefix}.k_proj.k_scale"
         v_scale_name = f"{prefix}.v_proj.v_scale"
@@ -405,13 +473,15 @@ class QwenWeightLoader(DirectWeightLoader):
         prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp.experts"
         fmt, mode = expert_format(self.quantization, prefix)
         activation_options = {}
+        use_a4_prefill = bool(self.force_moe_decode_a16 and self.moe_prefill_activation != "a16")
         if self.force_moe_decode_a16:
             if fmt not in ("nvfp4", "nvfp4_csf") or mode != "a4":
                 raise ValueError("force_moe_decode_a16 requires calibrated W4A4 NVFP4 routed experts")
             if (g.moe_intermediate_size // self.shard.world_size) % 64:
                 raise ValueError("force_moe_decode_a16 requires rank-local expert intermediate width divisible by 64")
             mode = "a16"
-            activation_options["a4_prefill"] = True
+            if use_a4_prefill:
+                activation_options["a4_prefill"] = True
         if self.expert_scale_compression is not None:
             if fmt not in ("nvfp4", "nvfp4_csf"):
                 raise ValueError("Qwen expert scale compression requires NVFP4 routed experts")
@@ -427,7 +497,7 @@ class QwenWeightLoader(DirectWeightLoader):
                     "global_scale_name": "weight_global_scale",
                     "global_scale_kind": "reciprocal",
                     "input_scale_name": (
-                        "input_global_scale" if (mode == "a4" or self.force_moe_decode_a16) else None
+                        "input_global_scale" if (mode == "a4" or use_a4_prefill) else None
                     ),
                 }
                 if compressed
@@ -440,7 +510,7 @@ class QwenWeightLoader(DirectWeightLoader):
                 intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=32 if fmt == "mxfp4" else 16),
                 scale_vectors=(
                     _expert_scale_vectors(self._sources, layer, ids, compressed=compressed)
-                    if mode == "a4" or self.force_moe_decode_a16
+                    if mode == "a4" or use_a4_prefill
                     else None
                 ),
                 scale_compression=self.expert_scale_compression,

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,7 +14,7 @@ from safetensors.torch import save_file
 import torch
 
 from ignition.errors import UsageError
-from ignition.parameters import ParameterContext
+from ignition.parameters import ParameterContext, ParameterScope
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
@@ -34,7 +35,7 @@ from hyperflare_recipes.recipes.deepseek41.steering import (
 )
 from hyperflare_recipes.recipes.qwen38 import contract as qw_contract
 from hyperflare_recipes.recipes.qwen38.decoder_state import DecoderInputs as QwenDecoderInputs
-from hyperflare_recipes.recipes.qwen38.recipe import Qwen38Parameters
+from hyperflare_recipes.recipes.qwen38.recipe import Qwen38Parameters, Qwen4Parameters
 from hyperflare_recipes.recipes.qwen38.steering import (
     SUBSPACE_RANK as QW_RANK,
     SteeringSidecar as QwenSteeringSidecar,
@@ -212,7 +213,10 @@ def test_deepseek41_sidecar_validation_layer_scale_guard_and_partial_sum_lineari
     attn_out = torch.randn((4, DS_HIDDEN), generator=g, dtype=torch.bfloat16)
     scales = torch.tensor([-0.0, 0.0, 0.5, 1.0], dtype=torch.float32)
     ts = gather_token_steering_scale(scales, torch.tensor([0, 1, 2, 3], dtype=torch.int32))
+    original_attn = attn_out.clone()
     steered_attn = ds_steer_attention(attn_out, layer, ts)
+    assert steered_attn is not attn_out
+    assert torch.equal(attn_out.view(torch.uint16), original_attn.view(torch.uint16))
     assert torch.equal(steered_attn[0].view(torch.uint16), attn_out[0].view(torch.uint16))
     assert torch.equal(steered_attn[1].view(torch.uint16), attn_out[1].view(torch.uint16))
     assert not torch.equal(steered_attn[3].view(torch.uint16), attn_out[3].view(torch.uint16))
@@ -297,7 +301,7 @@ def test_deepseek41_row_shard_dma_roce_and_ffn_gathered_steering(tmp_path: Path)
             def __init__(self, out: torch.Tensor) -> None:
                 self._out = out
 
-            def start(self, x, *, dependencies=(), copy_input=False):
+            def start(self, x, *, dependencies=(), copy_input=False, anchors=()):
                 return SimpleNamespace(output=self._out)
 
             def finish(self, pending, dep):
@@ -473,7 +477,10 @@ def test_qwen38_sidecar_validation_nonzero_basis_and_rank2_projection(tmp_path: 
 
     g = torch.Generator().manual_seed(99)
     replicated_out = torch.randn((6, QW_HIDDEN), generator=g, dtype=torch.bfloat16)
+    original_out = replicated_out.clone()
     out = qw_steer_attention(replicated_out, layer, ts)
+    assert out is not replicated_out
+    assert torch.equal(replicated_out.view(torch.uint16), original_out.view(torch.uint16))
     for r in (0, 2, 3, 5):
         assert torch.equal(out[r].view(torch.uint16), replicated_out[r].view(torch.uint16))
 
@@ -486,6 +493,129 @@ def test_qwen38_sidecar_validation_nonzero_basis_and_rank2_projection(tmp_path: 
     Qwen38Parameters(steering_sidecar=str(syn)).validate(ctx)
     with pytest.raises(UsageError, match="cannot accompany --shard-hyperconnections"):
         Qwen38Parameters(steering_sidecar=str(syn), shard_hyperconnections=True).validate(ctx)
+
+
+@pytest.mark.parametrize("hidden", [QW_HIDDEN, 2048])
+@pytest.mark.parametrize("metadata", [
+    None,
+    {"schema_version": "1"},
+    {"format": "flare-runtime-steering-v1"},
+    {"format": "warmind-qwen4-duo-steering-sidecar", "model": "Qwen4-35B-A3B"},
+])
+def test_qwen_v1_preserves_uncapped_scalar_strength(tmp_path, hidden, metadata):
+    path = tmp_path / "legacy.safetensors"
+    basis = torch.zeros(2, hidden, dtype=torch.bfloat16)
+    basis[0, 0] = 1
+    save_file({"layers.0.basis": basis, "layers.0.strength": torch.tensor(3.25)}, path, metadata=metadata)
+    layer = QwenSteeringSidecar.load(path, torch.device("cpu"), hidden_size=hidden).layers[0]
+    output = torch.ones(1, hidden)
+    expected = output.clone()
+    expected[0, 0] = -2.25
+    assert torch.equal(qw_steer_attention(output, layer, torch.ones(1, 1)), expected)
+
+
+@pytest.mark.parametrize("rank", [1, 2, 3])
+@pytest.mark.parametrize("hidden", [QW_HIDDEN, 2048])
+@pytest.mark.parametrize("oblique", [False, True])
+def test_qwen_v2_projection_and_rebuild_views(tmp_path, rank, hidden, oblique):
+    from ignition.preparation.rebuild_manifest import declared_views
+    from hyperflare_recipes.recipes.qwen38.bootstrap import _rebuild_weights
+    from hyperflare_recipes.recipes.qwen38.decoder import ModelWeights
+
+    basis = torch.eye(rank, hidden, dtype=torch.bfloat16)
+    strength = torch.tensor([2.0, 0.25, 0.0])[:rank] if oblique else torch.tensor(2.0)
+    tensors = {"layers.3.basis": basis, "layers.3.strength": strength}
+    read = basis.roll(3, dims=1) * 3 if oblique else basis
+    if oblique:
+        tensors["layers.3.read_basis"] = read
+    path = tmp_path / "directions.safetensors"
+    save_file(tensors, path, metadata={"schema_version": "2", "read_site": "post_o_proj"})
+    sidecar = QwenSteeringSidecar.load(path, torch.device("cpu"), hidden_size=hidden, layer_count=4)
+    assert sidecar.sha256 == hashlib.sha256(path.read_bytes()).digest()
+    layer = sidecar.layers[3]
+    output = torch.arange(3 * hidden, dtype=torch.float32).view(3, hidden)
+    output[0, 0] = -0.0
+    output[0, 1].view(torch.int32).fill_(0x7FC01234)
+    original = output.clone()
+    scales = torch.tensor([[0.0], [0.5], [1.0]])
+    expected = original.clone()
+    expected[1:] -= ((original[1:] @ read.float().T) * (strength * scales[1:])) @ basis.float()
+    actual = qw_steer_attention(output, layer, scales)
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+    assert torch.equal(output.view(torch.int32), original.view(torch.int32))
+
+    tree = torch.nn.Module()
+    tree.model = torch.nn.Module()
+    tree.model.language_model = torch.nn.Module()
+    tree.model.language_model.embed_tokens = tree.model.language_model.hyper_connection_mixer = None
+    tree.lm_head = None
+    head = torch.ones(1)
+    weights = ModelWeights(tree, (), None, 0, steering=sidecar, lm_head=head)
+    views = [(name, tensor) for name, _, tensor, _, _ in declared_views(_rebuild_weights(weights, None, None, head))]
+    expected_views = {"weights.lm_head": head, "weights.steering.layers[3].basis": layer.basis}
+    if oblique:
+        expected_views["weights.steering.layers[3].read_basis"] = layer.read_basis
+        expected_views["weights.steering.layers[3].strength"] = layer.strength
+    assert sorted(name for name, _ in views) == sorted(expected_views)
+    for name, tensor in views:
+        assert tensor is expected_views[name]
+        assert tensor.dtype == torch.float32
+
+
+@pytest.mark.parametrize("metadata,rank,strength,read_shape,error", [
+    ({"schema_version": "2"}, 2, 2.01, None, "at most 2.0"),
+    ({"format": "flare-runtime-steering-v2"}, 2, 2.01, None, "at most 2.0"),
+    ({}, 1, 2.01, None, "at most 2.0"),
+    ({}, 2, 2.01, (2, 8), "at most 2.0"),
+    ({}, 3, [1.0, 2.01, 1.0], None, "at most 2.0"),
+    ({}, 2, [0.5], None, "strength"),
+    ({}, 2, [0.5, float("nan")], None, "strength"),
+    ({}, 0, 1.0, None, "rank"),
+    ({}, 4, 1.0, None, "rank"),
+    ({}, 2, 1.0, (2, 7), "read_basis"),
+    ({}, 2, 1.0, (1, 8), "read_basis"),
+    ({"read_site": "pre_o_proj"}, 2, 1.0, None, "pre_o_proj"),
+    ({"schema_version": "2", "read_site": "pre_o_proj"}, 3, 1.0, (3, 8), "pre_o_proj"),
+    ({"schema_version": "1"}, 2, [1.0, 1.0], None, "schema v1"),
+    ({"format": "warmind-qwen4-duo-steering-sidecar"}, 2, [1.0, 1.0], None, "steering format"),
+    ({"format": "warmind-qwen4-duo-steering-sidecar"}, 2, 1.0, (2, 8), "steering format"),
+    ({"format": "flare-runtime-steering-v99"}, 2, 1.0, None, "steering format"),
+])
+def test_qwen_sidecar_rejects_invalid_directions(tmp_path, metadata, rank, strength, read_shape, error):
+    path = tmp_path / "invalid.safetensors"
+    tensors = {"layers.0.basis": torch.eye(rank, 8), "layers.0.strength": torch.tensor(strength)}
+    if read_shape is not None:
+        tensors["layers.0.read_basis"] = torch.ones(read_shape)
+    save_file(tensors, path, metadata=metadata)
+    with pytest.raises(ValueError, match=error):
+        QwenSteeringSidecar.load(path, torch.device("cpu"), hidden_size=8)
+
+
+@pytest.mark.parametrize("parameters", [Qwen38Parameters, Qwen4Parameters])
+def test_qwen_weight_reuse_tracks_sidecar_content(tmp_path, parameters):
+    path = tmp_path / "profile.safetensors"
+    params = parameters(steering_sidecar=str(path))
+    tensors = {"layers.0.basis": torch.eye(2, 8), "layers.0.strength": torch.tensor(3.0)}
+    save_file(tensors, path)
+
+    def target_weights():
+        return {key: value for key, scope, value in params.manifest_parameters(ParameterContext())
+                if scope is ParameterScope.TARGET_WEIGHT}
+
+    first = target_weights()
+    tensors.update({"layers.1.basis": torch.eye(1, 8), "layers.1.strength": torch.tensor(1.0)})
+    save_file(tensors, path)
+    with pytest.raises(ValueError, match="at most 2.0"):
+        QwenSteeringSidecar.load(path, torch.device("cpu"), hidden_size=8)
+    tensors["layers.0.strength"] = torch.tensor(2.0)
+    save_file(tensors, path)
+    second = target_weights()
+    assert first != second
+    loaded = QwenSteeringSidecar.load(path, torch.device("cpu"), hidden_size=8)
+    assert second["qwen38.steering_sidecar_sha256"] == loaded.sha256.hex()
+    path.unlink()
+    with pytest.raises(UsageError, match="--steering-sidecar"):
+        target_weights()
 
 
 def _build_deepseek_bootstrap_signatures(steering: bool) -> tuple[dict[str, SimpleNamespace], dict[str, torch.Tensor]]:
@@ -630,7 +760,7 @@ def test_deepseek41_pre_allreduce_attention_linearity_and_split_mhc_fused_path(t
         project_subspace_steering(
             torch.zeros((2, DS_HIDDEN), dtype=torch.bfloat16),
             layer.direction.to("meta"),
-            layer.alpha,
+            layer.alpha_tensor,
             torch.zeros((2, 1), dtype=torch.float32),
         )
 
@@ -641,14 +771,14 @@ def test_deepseek41_pre_allreduce_attention_linearity_and_split_mhc_fused_path(t
 
     pre_sum_fp32 = sum(
         project_subspace_steering(
-            p.float(), layer.direction, layer.alpha, scales, gain_delta=layer.attention_gain_delta
+            p.float(), layer.direction, layer.alpha_tensor, scales, gain_delta=layer.attention_gain_delta
         )
         for p in partials
     )
     post_sum_fp32 = project_subspace_steering(
         sum(p.float() for p in partials),
         layer.direction,
-        layer.alpha,
+        layer.alpha_tensor,
         scales,
         gain_delta=layer.attention_gain_delta,
     )
@@ -704,12 +834,12 @@ def test_deepseek41_pre_allreduce_attention_linearity_and_split_mhc_fused_path(t
         post=None,
         attention_hc=SimpleNamespace(
             post_y_norm=lambda *a, **kw: (res_in, norm_in, None, None),
-            start_sinkhorn=lambda r, dep: "attn_tok_0",
+            start_sinkhorn=lambda r, dep, *, anchors=(): "attn_tok_0",
             finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
         ),
         attention=lambda norm, meta, sel, **kw: (raw_attended_0, (), sel),
         ffn_hc=SimpleNamespace(
-            start_sinkhorn=lambda r, dep: "ffn_tok_0",
+            start_sinkhorn=lambda r, dep, *, anchors=(): "ffn_tok_0",
             finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
         ),
         router_projection=lambda x: x,
@@ -736,12 +866,12 @@ def test_deepseek41_pre_allreduce_attention_linearity_and_split_mhc_fused_path(t
         concurrent_shared=None,
         post=None,
         attention_hc=SimpleNamespace(
-            start_sinkhorn=lambda r, dep: "attn_tok_1",
+            start_sinkhorn=lambda r, dep, *, anchors=(): "attn_tok_1",
             finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
         ),
         attention=lambda norm, meta, sel, **kw: (raw_attended_1, (), sel),
         ffn_hc=SimpleNamespace(
-            start_sinkhorn=lambda r, dep, *extra: SimpleNamespace(pre_out=None),
+            start_sinkhorn=lambda r, dep, *extra, anchors=(): SimpleNamespace(pre_out=None),
             finish_sinkhorn=lambda tok, dep: (post_t, comb_t, mix_t),
         ),
         router_projection=lambda x: x,
@@ -778,41 +908,60 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
     from hyperflare_recipes.components.steering import _project_subspace_steering_kernel
 
     target = GPUTarget("cuda", 120, 32)
-    base_sig = {
+    signature = {
         "InPtr": "*bf16",
         "OutPtr": "*bf16",
         "BasisPtr": "*fp32",
+        "ReadBasisPtr": "*fp32",
         "GainPtr": "*fp32",
         "ScalePtr": "*fp32",
-        "strength": "fp64",  # Verify FP64 scalar input under torch.compile casts cleanly to FP32
+        "StrengthPtr": "*fp32",
+        "strength": "fp64",  # Whole-forward compilation may widen Python floats.
         "in_row_stride": "i32",
         "out_row_stride": "i32",
         "basis_row_stride": "i32",
+        "read_basis_row_stride": "i32",
         "scale_row_stride": "i32",
+        "strength_stride": "i32",
     }
-    for hidden, rank, has_strength, has_gain in (
-        (5120, 1, True, True),
-        (5120, 1, True, False),
-        (5120, 1, False, True),
-        (2560, 2, True, False),
+    for hidden, rank, has_strength, has_gain, tensor_strength in (
+        (5120, 1, True, True, True),
+        (5120, 1, True, False, True),
+        (5120, 1, True, True, False),
+        (5120, 1, True, False, False),
+        (5120, 1, False, True, False),
+        (2560, 2, True, False, False),
+        (4096, 1, True, False, False),
+        (4096, 2, True, False, False),
+        (4096, 3, True, False, False),
+        (4096, 3, True, False, True),
     ):
-        src = ASTSource(
-            fn=_project_subspace_steering_kernel,
-            signature=base_sig,
-            constexprs={
+        for in_ptr, out_ptr in (("*bf16", "*bf16"), ("constexpr", "*bf16"), ("*bf16", "*fp16"), ("*bf16", "*fp32")):
+            variant_signature = signature | {"InPtr": in_ptr, "OutPtr": out_ptr}
+            constexprs = {
                 "HIDDEN": hidden,
                 "RANK": rank,
                 "HAS_STRENGTH": has_strength,
+                "STRENGTH_IS_TENSOR": tensor_strength,
                 "HAS_GAIN": has_gain,
                 "BLOCK_D": 1024,
-            },
-        )
-        compiled = triton.compile(src, target=target, options={"num_warps": 8})
-        assert compiled.asm.get("ptx")
+            }
+            if in_ptr == "constexpr":
+                constexprs["InPtr"] = None
+            src = ASTSource(
+                fn=_project_subspace_steering_kernel,
+                signature=variant_signature,
+                constexprs=constexprs,
+            )
+            compiled = triton.compile(src, target=target, options={"num_warps": 8})
+            assert compiled.asm.get("ptx")
 
 
+@pytest.mark.parametrize("inplace", [False, True])
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton parity check")
-def test_triton_subspace_steering_cuda_matches_torch_reference(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_triton_subspace_steering_cuda_matches_torch_reference(
+    monkeypatch: pytest.MonkeyPatch, inplace: bool,
+) -> None:
     import hyperflare_recipes.components.steering as st_mod
 
     ref_fn = st_mod._project_subspace_steering_torch
@@ -822,11 +971,14 @@ def test_triton_subspace_steering_cuda_matches_torch_reference(monkeypatch: pyte
     def _forbid_fallback(*args, **kwargs):
         raise AssertionError("CUDA BF16 Triton test unexpectedly fell back to PyTorch reference")
 
-    for hidden, rank, strength, has_gain in (
-        (5120, 1, 1.35, True),
-        (5120, 1, 1.35, False),
-        (5120, 1, 0.0, True),
-        (2560, 2, 1.35, False),
+    for hidden, rank, strength, has_gain, asymmetric in (
+        (5120, 1, 1.35, True, False),
+        (5120, 1, 1.35, False, False),
+        (5120, 1, 0.0, True, False),
+        (2560, 2, 1.35, False, False),
+        (4096, 3, 1.35, False, False),
+        (4096, 3, torch.tensor([0.5, 1.0, 1.5], device=dev), False, False),
+        (4096, 3, torch.tensor([0.5, 1.0, 1.5], device=dev), True, True),
     ):
         # Include row-strided non-contiguous x (sliced from wider stride) and explicit BF16 NaN payload
         backing = torch.randn((34, hidden), generator=g, device=dev, dtype=torch.bfloat16)
@@ -836,6 +988,7 @@ def test_triton_subspace_steering_cuda_matches_torch_reference(monkeypatch: pyte
         raw_b = torch.randn((rank, hidden), generator=g, device=dev, dtype=torch.float32)
         basis, _ = torch.linalg.qr(raw_b.t(), mode="reduced")
         basis = basis.t().contiguous()
+        read_basis = torch.randn((rank, hidden), generator=g, device=dev, dtype=torch.float32) if asymmetric else None
         gain = torch.randn((hidden,), generator=g, device=dev, dtype=torch.float32) * 0.05 if has_gain else None
         scales = torch.tensor(
             [[0.0], [-0.0], [0.25], [0.5], [1.0]] + [[float(i % 3) * 0.5] for i in range(12)],
@@ -843,38 +996,60 @@ def test_triton_subspace_steering_cuda_matches_torch_reference(monkeypatch: pyte
             dtype=torch.float32,
         )
         basis_2d = basis.unsqueeze(0) if basis.ndim == 1 else basis
-        out_torch = ref_fn(x, basis_2d, strength, scales, gain_delta=gain)
+        x_orig = backing.clone()[::2]
+        out_torch = ref_fn(
+            x_orig, basis_2d, strength, scales, gain_delta=gain,
+            read_input=x_orig if asymmetric else None, read_basis=read_basis, inplace=False,
+        )
         with monkeypatch.context() as mp:
             mp.setattr(st_mod, "_project_subspace_steering_torch", _forbid_fallback)
-            out_triton = project_subspace_steering(x, basis, strength, scales, gain_delta=gain)
+            out_triton = project_subspace_steering(
+                x, basis, strength, scales, gain_delta=gain,
+                read_input=x if asymmetric else None, read_basis=read_basis, inplace=inplace,
+            )
+        assert (out_triton is x) == inplace
+        if not inplace:
+            assert torch.equal(x.view(torch.uint16), x_orig.view(torch.uint16))
+        if rank == 1 and strength != 0.0:
+            alpha = torch.tensor([strength], device=dev, dtype=torch.float32)
+            with monkeypatch.context() as mp:
+                mp.setattr(st_mod, "_project_subspace_steering_torch", _forbid_fallback)
+                bound = project_subspace_steering(x_orig.clone(), basis, alpha, scales, gain_delta=gain, inplace=True)
+            assert torch.equal(bound.view(torch.uint16), out_triton.view(torch.uint16))
         zero_rows = (scales[:, 0] == 0.0)
         nz_rows = ~zero_rows
-        assert torch.equal(out_triton[zero_rows].view(torch.uint16), x[zero_rows].view(torch.uint16))
-        assert not torch.equal(out_triton[nz_rows].view(torch.uint16), x[nz_rows].view(torch.uint16))
+        assert torch.equal(out_triton[zero_rows].view(torch.uint16), x_orig[zero_rows].view(torch.uint16))
+        assert not torch.equal(out_triton[nz_rows].view(torch.uint16), x_orig[nz_rows].view(torch.uint16))
         assert torch.allclose(out_triton[nz_rows].float(), out_torch[nz_rows].float(), atol=1e-4, rtol=2 * (2**-7))
 
-    # CUDA graph capture + replay toggling live scales in-place (0.0 <-> 1.0)
+    # Capture rank-3 vector-strength projection and replay live scales in both ownership modes.
     x_g = torch.randn((4, 5120), generator=g, device=dev, dtype=torch.bfloat16)
-    b_g = torch.randn((1, 5120), generator=g, device=dev, dtype=torch.float32)
-    b_g = b_g / b_g.norm()
+    x_g_orig = x_g.clone()
+    b_g = torch.randn((3, 5120), generator=g, device=dev, dtype=torch.float32)
+    b_g = torch.linalg.qr(b_g.t(), mode="reduced").Q.t().contiguous()
+    strength_g = torch.tensor([0.5, 1.0, 1.5], device=dev, dtype=torch.float32)
     gd_g = torch.randn((5120,), generator=g, device=dev, dtype=torch.float32) * 0.05
     s_g = torch.zeros((4, 1), device=dev, dtype=torch.float32)
     # Warmup before capture
-    _ = project_subspace_steering(x_g, b_g, 1.2, s_g, gain_delta=gd_g)
+    _ = project_subspace_steering(x_g, b_g, strength_g, s_g, gain_delta=gd_g, inplace=inplace)
     torch.cuda.synchronize()
+    x_g.copy_(x_g_orig)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out_g = project_subspace_steering(x_g, b_g, 1.2, s_g, gain_delta=gd_g)
+        out_g = project_subspace_steering(x_g, b_g, strength_g, s_g, gain_delta=gd_g, inplace=inplace)
+    assert (out_g is x_g) == inplace
+    x_g.copy_(x_g_orig)
     s_g.fill_(0.0)
     graph.replay()
     torch.cuda.synchronize()
-    assert torch.equal(out_g.view(torch.uint16), x_g.view(torch.uint16))
+    assert torch.equal(out_g.view(torch.uint16), x_g_orig.view(torch.uint16))
+    x_g.copy_(x_g_orig)
     s_g.copy_(torch.tensor([[0.0], [1.0], [0.5], [1.0]], device=dev, dtype=torch.float32))
     graph.replay()
     torch.cuda.synchronize()
-    ref_g = ref_fn(x_g, b_g, 1.2, s_g, gain_delta=gd_g)
-    assert torch.equal(out_g[0].view(torch.uint16), x_g[0].view(torch.uint16))
-    assert not torch.equal(out_g[1].view(torch.uint16), x_g[1].view(torch.uint16))
+    ref_g = ref_fn(x_g_orig, b_g, strength_g, s_g, gain_delta=gd_g, inplace=False)
+    assert torch.equal(out_g[0].view(torch.uint16), x_g_orig[0].view(torch.uint16))
+    assert not torch.equal(out_g[1].view(torch.uint16), x_g_orig[1].view(torch.uint16))
     assert torch.allclose(out_g[1:].float(), ref_g[1:].float(), atol=1e-4, rtol=2 * (2**-7))
 
 
@@ -1167,7 +1342,7 @@ def test_sidecar_loaders_require_hidden_size_and_check_layer_count_before_alloca
 ) -> None:
     """Sidecar loaders require explicit hidden_size, check layer_count before allocating buffers, and support Qwen4 hidden_size=2048."""
     import hyperflare_recipes.recipes.deepseek41.steering as ds_steering_mod
-    import hyperflare_recipes.recipes.qwen38.steering as qw_steering_mod
+    import hyperflare_recipes.components.steering as shared_steering
 
     ds_path = _write_deepseek_sidecar(tmp_path / "ds_req.safetensors")
     qw_path = _write_qwen_sidecar(tmp_path / "qw_req.safetensors")
@@ -1178,10 +1353,10 @@ def test_sidecar_loaders_require_hidden_size_and_check_layer_count_before_alloca
         QwenSteeringSidecar.load(qw_path, torch.device("cpu"))
 
     def fail_alloc(*_args, **_kwargs):
-        raise AssertionError("persistent_copy should not run when layer_count validation fails")
+        raise AssertionError("layer_count validation must precede persistent allocation")
 
     monkeypatch.setattr(ds_steering_mod, "persistent_copy", fail_alloc)
-    monkeypatch.setattr(qw_steering_mod, "persistent_copy", fail_alloc)
+    monkeypatch.setattr(shared_steering, "persistent_empty", fail_alloc)
 
     with pytest.raises(ValueError, match="layer outside the DeepSeek V4.1 decoder"):
         DeepSeekSteeringSidecar.load(ds_path, torch.device("cpu"), hidden_size=DS_HIDDEN, layer_count=6)
@@ -1360,7 +1535,7 @@ def _make_qwen38_decoder_stub(
             self.rows_out = rows_out
             self.slice_indices = slice_indices
 
-        def start(self, x, *, dependencies=()):
+        def start(self, x, *, dependencies=(), anchors=()):
             return x
 
         def finish(self, pending, dep, *, dependencies=()):

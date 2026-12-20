@@ -205,7 +205,7 @@ class QSAState:
         """
         if type(pages) is not int or pages <= 0:
             raise ValueError("QSA page capacity must be positive")
-        def pages_like(value, name):
+        def pages_like(value, name, **options):
             if metadata_mode is not None:
                 from ignition.preparation.deferred import deferred_tensor
 
@@ -213,11 +213,11 @@ class QSAState:
                                        device=value.device, mode=metadata_mode)
             if storage is not None:
                 return storage.device_allocate(prefix + name, (pages, *value.shape[1:]), value.dtype,
-                    group="KV_PAGES", maximum=pages, units=backed_pages)
+                    group="KV_PAGES", maximum=pages, units=backed_pages, **options)
             return torch.zeros((pages, *value.shape[1:]), dtype=value.dtype, device=value.device)
         return type(self)(pages_like(self.main_k_cache, "key"), pages_like(self.main_v_cache, "value"),
-            pages_like(self.compressed_k_cache, "selector"), self.raw_k_ring, self.raw_logical_positions,
-            self.raw_rope_positions, self.raw_interval_start_positions)
+            pages_like(self.compressed_k_cache, "selector", pin_in_device=True), self.raw_k_ring,
+            self.raw_logical_positions, self.raw_rope_positions, self.raw_interval_start_positions)
 
 
 @dataclass(frozen=True)
@@ -402,7 +402,10 @@ class PreparedAttention:
                  projection_workspace: ScratchArena | torch.Tensor | None = None,
                  max_cache_pages: int | None = None, cache_only: bool = False,
                  shard=None, qsa_gather_runtime=None, qsa_shard_mode: str | None = None,
-                 coordinator=None, input_encoded=None) -> None:
+                 coordinator=None, input_encoded=None,
+                 dense_activation_mode: str = "auto") -> None:
+        if dense_activation_mode not in ("auto", "a16", "quantized"):
+            raise ValueError("QSA dense_activation_mode must be 'auto', 'a16', or 'quantized'")
         self.q_heads, self.kv_heads = scratch.query.shape[1], scratch.key.shape[1]
         self.cache_only = cache_only
         self.module, self.scratch, self.state = module, scratch, state
@@ -456,7 +459,8 @@ class PreparedAttention:
                         q_heads=self.q_heads, kv_heads=self.kv_heads,
                         mrope_sections=(11, 11, 10), mrope_interleaved=True,
                         rms_norm_eps=module.config.rms_norm_eps,
-                        score_workspace_bytes=score_workspace)
+                        score_workspace_bytes=score_workspace,
+                        selected_forward_fp8=False)
         if rotary.cos.shape[0] < context:
             raise ValueError("rotary table capacity must cover the admitted context")
         self.projections = {}
@@ -508,6 +512,7 @@ class PreparedAttention:
         self._input_encoded_keys: frozenset[str] = frozenset()
         if (
             input_encoded is not None
+            and dense_activation_mode != "a16"
             and not sm103.is_sm103(source.device)
             and isinstance(qkv_weight, MXFP8LinearWeight)
             and isinstance(index_weight, MXFP8LinearWeight)
@@ -520,7 +525,8 @@ class PreparedAttention:
             if isinstance(weight, torch.Tensor):
                 return UnquantizedProjection(source, weight, output, session=session, name=f"{name}.{key}")
             return QuantizedProjection(source, weight, output, session=session,
-                                       name=f"{name}.{key}", activation_mode="auto", workspace=projection_workspace,
+                                       name=f"{name}.{key}", activation_mode=dense_activation_mode,
+                                       workspace=projection_workspace,
                                        encoded=input_encoded if key in self._input_encoded_keys else None)
 
         self.projections["qkv_proj"] = projection(source, qkv_weight, qkv_output, "qkv_proj")
@@ -550,7 +556,6 @@ class PreparedAttention:
         def prepare(materialized):
             storage = planned_scratch(materialized.scratch_specs(), workspace)
             binding = materialized.bind_for_preparation(scratch=storage, **self.binding_kwargs)
-            self.workspace = storage
             return PreparedCall(run=lambda: materialized.run_for_preparation(binding, **self.dynamic()),
                                 owners=prime_owners(workspace, storage, binding))
 

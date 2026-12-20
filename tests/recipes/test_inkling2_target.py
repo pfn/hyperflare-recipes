@@ -22,7 +22,7 @@ from hyperflare_recipes.recipes.inkling2.pool import RankGeometry, continuation_
 def configuration():
     path = Path(os.environ.get('FLARE_INKLING2_SNAPSHOT', '/data/models/Inkling-2-Small-NVFP4')) / 'config.json'
     if not path.is_file():
-        pytest.skip('requires the Inkling 2 checkpoint configuration')
+        path = Path(__file__).parent / 'fixtures/inkling2_small_nvfp4_config.json'
     return json.loads(path.read_text())
 
 
@@ -32,12 +32,12 @@ def test_target_and_draft_state_geometry(configuration):
     layout = continuation_layout(config.text, geometry, config.draft)
     assert (geometry.heads, geometry.kv_heads, geometry.ring) == (12, 2, 1152)
     assert config.text.global_layers == (5, 11, 17, 23, 29, 35, 41, 47)
-    assert sum(shape[0] for _, shape in page_specs(config.text, geometry, config.draft)) == 655360
-    assert layout.row_bytes == 31293440
+    assert sum(shape[0] for _, shape in page_specs(config.text, geometry, config.draft)) == 589824
+    assert layout.row_bytes == 29130752
     assert len([r for r in layout.regions if r.name.startswith('layer') and r.name.endswith('convolution')]) == 192
     for layer in (0, 1, 3, 4):
         assert layout.region(f'draft{layer}.key').shape == (1024, 2, 128)
-        assert layout.region(f'draft{layer}.key').dtype == torch.bfloat16
+        assert layout.region(f'draft{layer}.key').dtype == torch.float8_e4m3fn
     assert layout.region('draft.rnn_context').shape == (4608,)
     assert TensorParallelShard(3, 4).padded_partition(config.text.vocabulary, alignment=64) == (150912, 201216)
 
@@ -57,6 +57,64 @@ def _metadata(lengths, starts, device='cpu'):
           torch.arange(1, rows + 1, device=device), torch.zeros(rows, 1, dtype=torch.int32, device=device),
           torch.zeros(rows, max(lengths), dtype=torch.int64, device=device), torch.tensor([rows], device=device))
     return m
+
+
+def test_ring_window_stage_aot_guards_exclude_compiled_kernel(monkeypatch, tmp_path):
+    import hyperflare_recipes
+    from triton.compiler import CompiledKernel
+    from ignition.preparation.aot import aot_forward
+    from ignition.preparation.source_identity import source_roots
+    from hyperflare_recipes.recipes.inkling2 import attention
+    from hyperflare_recipes.recipes.inkling2.pool import KV_DTYPE, PAGE_TOKENS
+
+    kernel = object.__new__(CompiledKernel)
+    kernel.module = None
+    ring = attention.PreparedRingWindow.__new__(attention.PreparedRingWindow)
+    ring.key_rings = torch.zeros((1, 16), dtype=torch.uint8)
+    ring.value_rings = torch.zeros((1, 16), dtype=torch.uint8)
+    ring._requests = 1
+    ring._tokens = 2
+    ring.kv_heads = 1
+    ring.dim = 4
+    ring.staged_pages = 1
+    ring._stage_shape = (1, PAGE_TOKENS, 1, 4)
+    ring._stage_prepared = True
+    ring._stage_compiled = kernel
+    ring._stage_grid = (1, PAGE_TOKENS, 1)
+    ring._stage_opts = {}
+    key = torch.zeros((2, 1, 4), dtype=torch.bfloat16)
+    value = torch.zeros_like(key)
+    metadata = _metadata([2], [0])
+    metadata.state_rows.zero_()
+    launches = []
+
+    def eager_launch(raw_kernel, compiled, arguments, grid, **options):
+        launches.append((raw_kernel, compiled))
+
+    monkeypatch.setattr(attention, 'launch_triton', eager_launch)
+    outputs = ring.stage(key, value, metadata)
+    assert launches == [(attention._stage_kv_kernel, kernel)]
+    assert [tuple(output.shape) for output in outputs] == [
+        (1, PAGE_TOKENS, 1, 4), (1, PAGE_TOKENS, 1, 4), (1,),
+    ]
+    assert all(output.dtype == KV_DTYPE for output in outputs[:2])
+
+    def aot_launch(raw_kernel, compiled, arguments, grid, **options):
+        # Stand in for the device write while tracing the real stage guard on CPU.
+        arguments[-1].copy_(arguments[6])
+
+    monkeypatch.setattr(attention, 'launch_triton', aot_launch)
+    with source_roots((('hyperflare_recipes', hyperflare_recipes.__path__[0]),)):
+        artifact = aot_forward(
+            attention.PreparedRingWindow.stage,
+            example_args=(ring, key, value, metadata),
+            options={'compile_threads': 1},
+        )
+    path = tmp_path / 'ring_window_aot.bin'
+    artifact.save_compiled_function(str(path))
+    metadata.lengths.fill_(1)
+    _, _, lengths = artifact(attention.PreparedRingWindow.stage, (ring, key, value, metadata))
+    assert lengths.tolist() == [1] and lengths.data_ptr() != metadata.lengths.data_ptr()
 
 
 def test_short_convolution_matches_canonical_packed_sequences():
@@ -113,6 +171,8 @@ def test_checkpoint_attention_fp8_and_fp32_projection(configuration, layer, mode
     from hyperflare_recipes.recipes.inkling2.weights import InklingWeightLoader
 
     snapshot = Path(os.environ.get('FLARE_INKLING2_SNAPSHOT', '/data/models/Inkling-2-Small-NVFP4'))
+    if not (snapshot / 'config.json').is_file():
+        pytest.skip('requires the Inkling 2 checkpoint snapshot')
     device = torch.device('cuda', 0)
     config = ModelConfig.from_dict(configuration)
     shard = TensorParallelShard(0, 4)

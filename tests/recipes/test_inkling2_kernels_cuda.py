@@ -10,7 +10,12 @@ import torch
 import triton
 
 from ignition.preparation.triton import launch_triton, prepare_triton
-from hyperflare_recipes.recipes.inkling2.attention import _retain_kv_kernel, _stage_kv_kernel
+from hyperflare_recipes.recipes.inkling2.attention import (
+    _clip_k_norm_v_save_fp8_call,
+    _retain_kv_kernel,
+    _stage_kv_kernel,
+    batched_retain_kv_fp8,
+)
 from hyperflare_recipes.recipes.inkling2.loop import (
     GateWeights,
     PreparedCrossPassRouter,
@@ -405,3 +410,621 @@ def test_loop_non_power_of_two_rank_falls_back_cleanly():
     from ignition.preparation.rebuild_manifest import CONTAINER_FIELDS
     assert f"{GateWeights.__module__}.{GateWeights.__qualname__}" in CONTAINER_FIELDS
     assert not any("_norm_cat_qkv_packed" in k for k in CONTAINER_FIELDS)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("counts_list", [[0, 0, 0, 0], [1, 0, 3, 8], [8, 2, 16, 4], [20, 0, 17, 4]])
+def test_fused_clip_norm_and_batched_retain_kv_fp8_matches_reference(counts_list):
+    """_clip_k_norm_v_save_fp8_call + batched_retain_kv_fp8 matches l2_clip + RMSNorm + _retain_kv_kernel."""
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.inkling2.arithmetic import l2_clip
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(512 + sum(counts_list))
+    n_local, slots, ring, tokens, kv_heads, dim = 4, 6, 16, 24, 8, 128
+    row_elems = kv_heads * dim
+    row_bytes = n_local * 2 * ring * row_elems + 256
+    backing_ref = torch.randint(0, 255, (slots, row_bytes), dtype=torch.uint8, device=device).view(KV_DTYPE)
+    backing_got = backing_ref.clone()
+    k_offs = [2 * i * ring * row_elems for i in range(n_local)]
+    v_offs = [(2 * i + 1) * ring * row_elems for i in range(n_local)]
+    k_offs_t = torch.tensor(k_offs, dtype=torch.int64, device=device)
+    v_offs_t = torch.tensor(v_offs, dtype=torch.int64, device=device)
+
+    starts = torch.tensor([0, 5, 14, 29], dtype=torch.int32, device=device)
+    qstarts = torch.tensor([0, 4, 8, 16], dtype=torch.int32, device=device)
+    state_rows = torch.tensor([4, -1, 0, 2], dtype=torch.int32, device=device)
+    counts = torch.tensor(counts_list, dtype=torch.int32, device=device)
+    metadata = SimpleNamespace(state_rows=state_rows, starts=starts, query_start_loc=qstarts)
+
+    k_slab = torch.empty((n_local, tokens, row_elems), dtype=KV_DTYPE, device=device)
+    v_slab = torch.empty((n_local, tokens, row_elems), dtype=KV_DTYPE, device=device)
+    clip_thresh, eps = 10.0, 1e-6
+
+    for l in range(n_local):
+        k_in = torch.randn((tokens, kv_heads, dim), dtype=torch.bfloat16, device=device) * 4.0
+        v_in = torch.randn((tokens, kv_heads, dim), dtype=torch.bfloat16, device=device) * 4.0
+        k_got, v_got = _clip_k_norm_v_save_fp8_call(k_in, v_in, k_slab, v_slab, l, clip_thresh, eps)
+
+        k_ref = l2_clip(k_in, clip_thresh)
+        v_f = v_in.float()
+        v_ref = (v_f * torch.rsqrt(v_f.square().mean(dim=-1, keepdim=True) + eps)).to(torch.bfloat16)
+        # FP32 reduction order in Triton vs PyTorch can differ by at most 1 BF16 ULP at rounding midpoints.
+        assert torch.allclose(k_got.float(), k_ref.float(), rtol=1e-2, atol=1e-2)
+        assert (k_got.view(torch.int16).int() - k_ref.view(torch.int16).int()).abs().max().item() <= 1
+        assert torch.allclose(v_got.float(), v_ref.float(), rtol=1e-2, atol=1e-2)
+        assert (v_got.view(torch.int16).int() - v_ref.view(torch.int16).int()).abs().max().item() <= 1
+
+        k_ring_ref = backing_ref[:, k_offs[l]:k_offs[l] + ring * row_elems]
+        v_ring_ref = backing_ref[:, v_offs[l]:v_offs[l] + ring * row_elems]
+        # Invoke _retain_kv_kernel per layer on active rows (state_rows >= 0) as the exact reference.
+        active = state_rows >= 0
+        active_counts = torch.where(active, counts, torch.zeros_like(counts))
+        active_srows = torch.where(active, state_rows, torch.zeros_like(state_rows))
+        retain_w = min(16, ring)
+        _retain_kv_kernel[(4, retain_w)](
+            k_ring_ref, v_ring_ref, k_got.reshape(tokens, row_elems), v_got.reshape(tokens, row_elems),
+            active_srows, starts, active_counts, qstarts,
+            RING_LEN=ring, RING_ROW_STRIDE=row_bytes, ROW_ELEMS=row_elems, MAX_TOKENS=tokens,
+            BLOCK_E=triton.next_power_of_2(row_elems), num_warps=4,
+        )
+
+    batched_retain_kv_fp8(
+        k_slab, v_slab, backing_got, k_offs_t, v_offs_t, counts, metadata,
+        ring_len=ring, ring_row_stride=row_bytes, retain_w=min(16, ring),
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(backing_got.view(torch.uint8), backing_ref.view(torch.uint8))
+
+
+@torch.no_grad()
+def test_batched_verify_dual_dtype_reserved_backing_aot_and_cudagraph():
+    """aot_forward (StorageBackend) + CUDA-graph replay over dual-dtype reserved_backing matches eager."""
+    from types import SimpleNamespace
+    from hyperflare_recipes.components.causal_convolution import PreparedCausalConvolution, batched_commit_inplace
+    from ignition.preparation.compilation import compile_forward
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(919)
+    n_layers, n_local, slots, ring, tokens, kv_heads, dim = 2, 2, 6, 8, 16, 4, 128
+    kv_ch = kv_heads * dim
+    row_bytes = n_layers * 2 * 3 * kv_ch * 2 + n_local * 2 * ring * kv_ch + 256
+    backing_init = torch.randint(0, 120, (slots, row_bytes), dtype=torch.uint8, device=device)
+    backing_init.view(torch.bfloat16)[:, :n_layers * 2 * 3 * kv_ch].copy_(
+        torch.randn((slots, n_layers * 2 * 3 * kv_ch), dtype=torch.bfloat16, device=device)
+    )
+    backing_eager = backing_init.clone()
+    backing_aot = backing_init.clone()
+
+    off = 0
+    kv_offs, lk_offs, lv_offs = [], [], []
+    for _ in range(n_layers):
+        kv_offs.append(off // 2); off += 3 * kv_ch * 2
+        kv_offs.append(off // 2); off += 3 * kv_ch * 2
+    for _ in range(n_local):
+        lk_offs.append(off); off += ring * kv_ch
+        lv_offs.append(off); off += ring * kv_ch
+    kv_offs_t = torch.tensor(kv_offs, dtype=torch.int64, device=device)
+    lk_offs_t = torch.tensor(lk_offs, dtype=torch.int64, device=device)
+    lv_offs_t = torch.tensor(lv_offs, dtype=torch.int64, device=device)
+
+    starts = torch.tensor([0, 6, 12], dtype=torch.int32, device=device)
+    lengths = torch.tensor([4, 10, 2], dtype=torch.int32, device=device)
+    qstarts = torch.tensor([0, 4, 14, 16], dtype=torch.int32, device=device)
+    state_rows = torch.tensor([1, 3, 5], dtype=torch.int32, device=device)
+    requests = torch.empty((tokens,), dtype=torch.int32, device=device)
+    positions = torch.empty((tokens,), dtype=torch.int32, device=device)
+    for r in range(3):
+        s, l, q = int(starts[r]), int(lengths[r]), int(qstarts[r])
+        requests[q:q + l] = r
+        positions[q:q + l] = torch.arange(s, s + l, dtype=torch.int32, device=device)
+    meta = SimpleNamespace(
+        requests=requests, positions=positions, query_start_loc=qstarts,
+        state_rows=state_rows, starts=starts, lengths=lengths,
+    )
+    # Includes count=0 and count > ring (10 > 8).
+    counts = torch.tensor([0, 10, 2], dtype=torch.int32, device=device)
+
+    weights_k = [torch.randn((kv_ch, 1, 4), dtype=torch.float32, device=device) for _ in range(n_layers)]
+    weights_v = [torch.randn((kv_ch, 1, 4), dtype=torch.float32, device=device) for _ in range(n_layers)]
+    raw_ks = [torch.randn((tokens, kv_ch), dtype=torch.bfloat16, device=device) for _ in range(n_layers)]
+    raw_vs = [torch.randn((tokens, kv_ch), dtype=torch.bfloat16, device=device) for _ in range(n_layers)]
+
+    def make_step(backing):
+        b_bf16 = backing.view(torch.bfloat16)
+        convs = []
+        for i in range(n_layers):
+            hk = b_bf16[:, kv_offs[2 * i]:kv_offs[2 * i] + 3 * kv_ch].view(slots, 3, kv_ch)
+            hv = b_bf16[:, kv_offs[2 * i + 1]:kv_offs[2 * i + 1] + 3 * kv_ch].view(slots, 3, kv_ch)
+            convs.append((PreparedCausalConvolution(weights_k[i], hk), PreparedCausalConvolution(weights_v[i], hv)))
+
+        def step(cnts):
+            kv_raw = torch.empty((2 * n_layers, tokens, kv_ch), dtype=torch.bfloat16, device=device)
+            lk_fp8 = torch.empty((n_local, tokens, kv_ch), dtype=KV_DTYPE, device=device)
+            lv_fp8 = torch.empty((n_local, tokens, kv_ch), dtype=KV_DTYPE, device=device)
+            outs = []
+            for i in range(n_layers):
+                kc, vc = convs[i]
+                k = kc.forward_save_raw(raw_ks[i], meta, kv_raw, 2 * i)
+                v = vc.forward_save_raw(raw_vs[i], meta, kv_raw, 2 * i + 1)
+                k, v = _clip_k_norm_v_save_fp8_call(
+                    k.view(tokens, kv_heads, dim), v.view(tokens, kv_heads, dim),
+                    lk_fp8, lv_fp8, i, 10.0, 1e-6,
+                )
+                outs.append(k)
+            batched_commit_inplace(kv_raw, backing.view(torch.bfloat16), kv_offs_t, meta, cnts,
+                                   row_stride_elems=row_bytes // 2)
+            batched_retain_kv_fp8(lk_fp8, lv_fp8, backing.view(KV_DTYPE), lk_offs_t, lv_offs_t, cnts, meta,
+                                  ring_len=ring, ring_row_stride=row_bytes, retain_w=min(10, ring))
+            return outs[-1]
+
+        return step
+
+    eager_fn = make_step(backing_eager)
+    aot_fn = make_step(backing_aot)
+    out_eager = eager_fn(counts)
+
+    compiled = compile_forward(lambda: aot_fn(counts))
+    # Warmup compile_forward (StorageBackend._lower_storage) before CUDA graph capture.
+    backing_aot.copy_(backing_init)
+    _ = compiled()
+    torch.cuda.synchronize()
+    backing_aot.copy_(backing_init)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        out_aot = compiled()
+    backing_aot.copy_(backing_init)
+    g.replay()
+    torch.cuda.synchronize()
+
+    assert torch.equal(out_aot, out_eager)
+    assert torch.equal(backing_aot, backing_eager)
+
+
+
+@pytest.mark.parametrize("compact_logits", [False, True])
+@torch.no_grad()
+def test_decoder_verify_batch_commit_wiring_cuda(compact_logits):
+    """PreparedDecoder + PreparedLayer + PreparedAttention batched verify/commit matches per-layer fallback on CUDA."""
+    from types import SimpleNamespace
+    from hyperflare_recipes.components.causal_convolution import PreparedCausalConvolution
+    from hyperflare_recipes.recipes.inkling2.attention import (
+        Columns, LayerCache, PreparedAttention, PreparedRingWindow, VerifyBatchSlabs,
+    )
+    from hyperflare_recipes.recipes.inkling2.decoder import PreparedDecoder, PreparedLayer
+    from hyperflare_recipes.recipes.inkling2.pool import ContinuationPool, RankGeometry
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(20261206)
+    heads, kv_heads, dim, hidden = 4, 2, 128, 256
+    window, tokens, slots, pages = 128, 12, 5, 4
+    local_ids = frozenset({0, 2})
+    text = SimpleNamespace(
+        layers=3,
+        heads=heads,
+        kv_heads=kv_heads,
+        head_dim=dim,
+        hidden=hidden,
+        window=window,
+        convolution_width=4,
+        local=lambda layer: layer in local_ids,
+        global_layers=(1,),
+        log_scaling_floor=16.0,
+        log_scaling_alpha=0.1,
+        qk_clip=10.0,
+        relative_clip=10.0,
+        eps=1e-6,
+        residual_block=2,
+        valid_vocabulary=32,
+    )
+    geometry = RankGeometry.of(text, 1)
+    pool_batched = ContinuationPool.allocate(text, geometry, slots, pages, device)
+    pool_batched.reserved_backing.copy_(
+        torch.randint(0, 120, pool_batched.reserved_backing.shape, dtype=torch.uint8, device=device)
+    )
+    for cl in range(text.layers):
+        for name in ("key_convolution", "value_convolution", "attention_convolution", "mlp_convolution"):
+            h = pool_batched.history(cl, name)
+            h.copy_(torch.randn_like(h))
+    pool_fallback = ContinuationPool.allocate(text, geometry, slots, pages, device)
+    pool_fallback.reserved_backing.copy_(pool_batched.reserved_backing)
+
+    starts = torch.tensor([0, 7, 130], dtype=torch.int32, device=device)
+    lengths = torch.tensor([4, 5, 3], dtype=torch.int32, device=device)
+    qstarts = torch.tensor([0, 4, 9, 12], dtype=torch.int32, device=device)
+    state_rows = torch.tensor([1, 3, 4], dtype=torch.int32, device=device)
+    requests = torch.empty((tokens,), dtype=torch.int32, device=device)
+    positions = torch.empty((tokens,), dtype=torch.int32, device=device)
+    for r in range(3):
+        s, l, q = int(starts[r]), int(lengths[r]), int(qstarts[r])
+        requests[q:q + l] = r
+        positions[q:q + l] = torch.arange(s, s + l, dtype=torch.int32, device=device)
+    metadata = SimpleNamespace(
+        token_ids=torch.arange(tokens, dtype=torch.int64, device=device) % 32,
+        requests=requests,
+        positions=positions,
+        query_start_loc=qstarts,
+        state_rows=state_rows,
+        starts=starts,
+        lengths=lengths,
+        max_query_tokens=8,
+        live_counts=torch.tensor([tokens], dtype=torch.int32, device=device),
+        sample_indices=torch.tensor([0, 4, 9], dtype=torch.int64, device=device),
+    )
+    counts = torch.tensor([0, 4, 3], dtype=torch.int32, device=device)
+
+    embed_w = torch.randn((32, hidden), dtype=torch.bfloat16, device=device)
+    layer_specs = []
+    for i in range(text.layers):
+        is_local = text.local(i)
+        cols = Columns.of(is_local, heads, kv_heads, dim, 4)
+        proj_ws = tuple(
+            torch.randn((w_out, hidden), dtype=torch.bfloat16, device=device) * 0.05
+            for w_out in cols.widths()
+        )
+        kv_ch = kv_heads * dim
+        layer_specs.append(SimpleNamespace(
+            cols=cols,
+            proj_ws=proj_ws,
+            q_scale=torch.ones((heads, 1), dtype=torch.float32, device=device),
+            r_scale=torch.ones((heads, 1), dtype=torch.float32, device=device),
+            k_conv_w=torch.randn((kv_ch, 1, 4) if is_local else (4, kv_ch), dtype=torch.float32, device=device) * 0.1,
+            v_conv_w=torch.randn((kv_ch, 1, 4) if is_local else (4, kv_ch), dtype=torch.float32, device=device) * 0.1,
+            a_conv_w=torch.randn((hidden, 1, 4), dtype=torch.float32, device=device) * 0.1,
+            m_conv_w=torch.randn((hidden, 1, 4), dtype=torch.float32, device=device) * 0.1,
+            out_w=torch.randn((hidden, heads * dim), dtype=torch.bfloat16, device=device) * 0.05,
+            mlp_w=torch.randn((hidden, hidden), dtype=torch.bfloat16, device=device) * 0.05,
+        ))
+
+    def build_decoder(pool, *, batched):
+        dec = object.__new__(PreparedDecoder)
+        dec.weights = SimpleNamespace(
+            embedding=embed_w,
+            draft=None,
+            config=SimpleNamespace(text=text, draft=None),
+        )
+        dec.pool = pool
+        dec.mode = "verify"
+        dec.vision_state = None
+        dec.vocabulary_parallel = True
+        dec.sample = True
+        dec.need_output = True
+        dec.rows = None
+        dec.compact_logits = compact_logits
+        dec.first_token = torch.zeros((1,), dtype=torch.int64, device=device)
+        dec.reduction_dtype = torch.float32
+        dec.reduce = lambda x: x
+        dec.embedding_norm = lambda x: x
+        dec.output_mix = lambda xs: (xs[-1],)
+        dec.logits = lambda h: h[:, :text.valid_vocabulary].float()
+        dec.gather = None
+        dec.layers = []
+        for i, spec in enumerate(layer_specs):
+            is_local = text.local(i)
+            cache = LayerCache.of(pool, i)
+            attn = object.__new__(PreparedAttention)
+            torch.nn.Module.__init__(attn)
+            attn.layer = i
+            attn.mode = "verify"
+            attn.text = text
+            attn.cache = cache
+            attn.local = is_local
+            attn.heads, attn.kv_heads, attn.dim = heads, kv_heads, dim
+            attn.window, attn.ring = window, geometry.ring
+            attn.columns = spec.cols
+            attn.weights = SimpleNamespace(
+                query_clip_scale=spec.q_scale,
+                relative_clip_scale=spec.r_scale,
+            )
+            attn.projections = tuple(
+                (lambda src, w=w: torch.nn.functional.linear(src, w)) for w in spec.proj_ws
+            )
+            attn.key_convolution = PreparedCausalConvolution(
+                spec.k_conv_w, cache.key_history, dynamic_heads=0 if is_local else kv_heads
+            )
+            attn.value_convolution = PreparedCausalConvolution(
+                spec.v_conv_w, cache.value_history, dynamic_heads=0 if is_local else kv_heads
+            )
+            attn.value_norm = lambda v: (
+                v.float() * torch.rsqrt(v.float().square().mean(dim=-1, keepdim=True) + text.eps)
+            ).to(torch.bfloat16)
+            attn._verify = lambda v, _m: v["query"]
+            attn.gate = lambda x, g: x.view(g.shape[0], -1) * torch.sigmoid(g.float()).to(torch.bfloat16)
+            attn.output_projection = lambda x, w=spec.out_w: torch.nn.functional.linear(x, w).float()
+            attn._ring_window = (
+                PreparedRingWindow(
+                    cache.key_rings,
+                    cache.value_rings,
+                    torch.empty((tokens, kv_heads, dim), dtype=torch.bfloat16, device=device),
+                    torch.empty((tokens, kv_heads, dim), dtype=torch.bfloat16, device=device),
+                    metadata,
+                    ring=geometry.ring,
+                    window=window,
+                    tokens=tokens,
+                    counts=counts,
+                    mode="verify",
+                )
+                if is_local else None
+            )
+
+            layer = object.__new__(PreparedLayer)
+            torch.nn.Module.__init__(layer)
+            layer.layer = i
+            layer.cache_layer = i
+            layer.text = text
+            layer.mode = "verify"
+            layer.reduction = lambda x: x
+            layer.rows = None
+            layer.reduction_dtype = torch.float32
+            layer.router_dtype = torch.float32
+            layer.attention = attn
+            layer.input_mix = None
+            layer.input_norms = (lambda x: x,)
+            layer.mlp_mix = lambda xs, addend=None: (xs[-1] if addend is None else (xs[-1].float() + addend.float()).to(torch.bfloat16),)
+            layer.router_projection = lambda x: x
+            layer.router = lambda x, num_valid_tokens=None: SimpleNamespace(ids=None, weights=None)
+            layer.experts = lambda x, ids, ws, w=spec.mlp_w: torch.nn.functional.linear(x, w).float()
+            layer.attention_convolution = PreparedCausalConvolution(spec.a_conv_w, pool.history(i, "attention_convolution"))
+            layer.mlp_convolution = PreparedCausalConvolution(spec.m_conv_w, pool.history(i, "mlp_convolution"))
+            dec.layers.append(layer)
+
+        examples = {}
+        dec._verify_batch = (
+            dec._init_batched_verify_commit(pool, text, metadata, tokens, device, examples)
+            if batched else None
+        )
+        return dec
+
+    dec_batched = build_decoder(pool_batched, batched=True)
+    dec_fallback = build_decoder(pool_fallback, batched=False)
+    assert dec_batched._verify_batch is not None
+    assert dec_batched._verify_batch.local_indices == (0, -1, 1)
+
+    h_batched, logits_batched, _, records_batched = dec_batched(metadata)
+    h_fallback, logits_fallback, _, records_fallback = dec_fallback(metadata)
+    assert isinstance(records_batched, VerifyBatchSlabs)
+    assert isinstance(records_fallback, tuple) and len(records_fallback) == text.layers
+
+    dec_batched.commit(counts, records_batched, metadata)
+    dec_fallback.commit(counts, records_fallback, metadata)
+    torch.cuda.synchronize()
+
+    expected_rows = tokens if compact_logits else metadata.sample_indices.numel()
+    assert h_batched.shape == (expected_rows, hidden)
+    assert logits_batched.shape == (expected_rows, text.valid_vocabulary)
+    assert torch.equal(h_batched, h_fallback)
+    assert torch.equal(logits_batched, logits_fallback)
+    for cl in range(text.layers):
+        for name in ("key_convolution", "value_convolution", "attention_convolution", "mlp_convolution"):
+            assert torch.equal(pool_batched.history(cl, name), pool_fallback.history(cl, name))
+    # Local FP8 rings: Triton vs PyTorch K-clip/V-norm can differ by <= 1 BF16 ULP -> <= 1 FP8 ULP (12.5%); count=0 row is bit-exact.
+    for cl in (0, 2):
+        for kind in ("key", "value"):
+            r_b = pool_batched.ring_rows(cl, kind).view(KV_DTYPE)
+            r_f = pool_fallback.ring_rows(cl, kind).view(KV_DTYPE)
+            assert torch.equal(r_b[1].view(torch.uint8), r_f[1].view(torch.uint8))
+            assert torch.allclose(r_b.float(), r_f.float(), rtol=0.15, atol=1e-2)
+
+
+def _prepared_kernel(kernel, arguments, grid, **options):
+    return prepare_triton(kernel, arguments, grid, **options).compiled
+
+
+def _nan_like(tensor):
+    return torch.full_like(tensor, float("nan"))
+
+
+def _one_bfloat16_step(reference):
+    return reference.abs().clamp_min(1e-3) * 2 ** -8
+
+
+def _bfloat16_steps(actual, expected):
+    """Largest BF16 representation distance between two tensors, in units of one BF16 step."""
+    assert actual.shape == expected.shape
+    return ((actual.float() - expected.float()).abs() / _one_bfloat16_step(expected)).max().item()
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("tokens", [1, 6])
+def test_role_grid_of_the_single_stream_norm_cat_writes_the_prepared_bytes(tokens):
+    """The role grid of the single-stream norm-cat writes every prepared byte, and only those.
+
+    A visit spreads its destination row and its cross-pass message over one program
+    each instead of one program for both. Role 0 must write the destination half the
+    one-program launch writes, both roles together must cover every byte of the
+    prepared rows, and the message half must be the normalized message.
+    """
+    from hyperflare_recipes.recipes.inkling2.loop import NORM_CAT_ROLES, _norm_cat_from_cross_pass
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(1000 + tokens)
+    hidden, num_streams, stream_idx = 256, 4, 2
+    destination = torch.randn(tokens, hidden, dtype=torch.float32, device=device) * 0.1
+    n0 = (torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device) * 0.1)
+    n1 = (torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device) * 0.1)
+    probs = torch.sigmoid(torch.randn(tokens, num_streams, dtype=torch.float32, device=device))
+    options = dict(
+        STREAM_IDX=stream_idx, NUM_STREAMS=num_streams, HIDDEN=hidden, EPS=1e-6,
+        BLOCK=triton.next_power_of_2(hidden), num_warps=8, enable_fp_fusion=False,
+    )
+
+    single_cat = _nan_like(torch.empty((tokens, 2 * hidden), dtype=torch.bfloat16, device=device))
+    arguments = (destination, n0, n1, probs, single_cat)
+    compiled = _prepared_kernel(_norm_cat_from_cross_pass, arguments, (tokens, 1, 1), **options)
+    launch_triton(_norm_cat_from_cross_pass, compiled, arguments, (tokens, 1, 1), **options)
+    torch.cuda.synchronize()
+    assert not torch.isnan(single_cat[:, :hidden]).any()
+    assert torch.isnan(single_cat[:, hidden:]).all()
+
+    cat = _nan_like(single_cat)
+    arguments = (destination, n0, n1, probs, cat)
+    grid = (tokens, NORM_CAT_ROLES, 1)
+    compiled = _prepared_kernel(_norm_cat_from_cross_pass, arguments, grid, **options)
+    launch_triton(_norm_cat_from_cross_pass, compiled, arguments, grid, **options)
+    torch.cuda.synchronize()
+    assert not torch.isnan(cat).any()
+    assert torch.equal(cat[:, :hidden], single_cat[:, :hidden])
+    p1 = probs[:, stream_idx].double()
+    message = (1.0 - p1)[:, None] * n0.double() + p1[:, None] * n1.double()
+    inverse = torch.rsqrt((message * message).sum(dim=1, keepdim=True) / hidden + 1e-6)
+    expected = (message * inverse).to(torch.bfloat16)
+    assert _bfloat16_steps(cat[:, hidden:], expected) <= 1.0
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("tokens", [1, 6])
+def test_role_grid_of_the_packed_qkv_norm_cat_writes_every_stream(tokens):
+    """The packed Q/K/V norm-cat spreads its three controller streams over three programs.
+
+    A one-program launch packs Q only, the role grid packs every stream and leaves
+    the Q bytes of the one-program launch unchanged, and each stream carries the
+    normalized destination row and its normalized message.
+    """
+    from hyperflare_recipes.recipes.inkling2.loop import (
+        NORM_CAT_QKV_PACKED_ROLES, _norm_cat_qkv_packed)
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(1100 + tokens)
+    hidden, num_streams, base_stream = 256, 4, 1
+    destination = torch.randn(tokens, hidden, dtype=torch.float32, device=device) * 0.1
+    n0 = (torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device) * 0.1)
+    n1 = (torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device) * 0.1)
+    probs = torch.sigmoid(torch.randn(tokens, num_streams, dtype=torch.float32, device=device))
+    options = dict(
+        NUM_STREAMS=num_streams, T=tokens, HIDDEN=hidden, EPS=1e-6,
+        BLOCK=triton.next_power_of_2(hidden), num_warps=8, enable_fp_fusion=False,
+    )
+
+    packed = _nan_like(torch.empty((3, tokens, 2 * hidden), dtype=torch.bfloat16, device=device))
+    arguments = (destination, n0, n1, probs, packed, base_stream)
+    compiled = _prepared_kernel(_norm_cat_qkv_packed, arguments, (tokens, 1, 1), **options)
+    launch_triton(_norm_cat_qkv_packed, compiled, arguments, (tokens, 1, 1), **options)
+    torch.cuda.synchronize()
+    assert not torch.isnan(packed[0]).any()
+    assert torch.isnan(packed[1]).all() and torch.isnan(packed[2]).all()
+
+    packed = _nan_like(packed)
+    arguments = (destination, n0, n1, probs, packed, base_stream)
+    grid = (tokens, NORM_CAT_QKV_PACKED_ROLES, 1)
+    compiled = _prepared_kernel(_norm_cat_qkv_packed, arguments, grid, **options)
+    launch_triton(_norm_cat_qkv_packed, compiled, arguments, grid, **options)
+    torch.cuda.synchronize()
+    assert not torch.isnan(packed).any()
+    expected_destination = (destination.double() * torch.rsqrt(
+        destination.double().square().sum(1, keepdim=True) / hidden + 1e-6)).to(torch.bfloat16)
+    for stream in range(3):
+        assert torch.equal(packed[stream, :, :hidden], expected_destination)
+        p1 = probs[:, base_stream + stream].double()
+        message = (1.0 - p1)[:, None] * n0.double() + p1[:, None] * n1.double()
+        inverse = torch.rsqrt((message * message).sum(dim=1, keepdim=True) / hidden + 1e-6)
+        expected = (message * inverse).to(torch.bfloat16)
+        assert _bfloat16_steps(packed[stream, :, hidden:], expected) <= 1.0
+
+
+@pytest.fixture
+def _fp32_projection_reduction():
+    """Accumulate the reference projections in FP32, the accumulation of the compiled graph."""
+    previous = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+    yield
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = previous
+
+
+def _gate_weights(device, hidden, rank, seed):
+    generator = torch.Generator(device=device).manual_seed(seed)
+    down = (torch.randn(rank, 2 * hidden, dtype=torch.bfloat16, device=device,
+                        generator=generator) * 0.02)
+    gain = (torch.randn(hidden, rank, dtype=torch.bfloat16, device=device,
+                        generator=generator) * 0.02)
+    forget = (torch.randn(hidden, rank, dtype=torch.bfloat16, device=device,
+                          generator=generator) * 0.02)
+    return GateWeights(
+        down=down,
+        forget_gain=torch.cat((forget, gain), dim=0).contiguous(),
+        forget_t=forget.t().contiguous(),
+        gain_t=gain.t().contiguous(),
+    )
+
+
+@torch.no_grad()
+@pytest.mark.usefixtures("_fp32_projection_reduction")
+def test_decode_rank_projection_reproduces_the_linear_pair():
+    """The two decode rank-projection launches write the row the `F.linear` pair writes.
+
+    A one-row visit streams both gate weights once and reduces inside the program,
+    so the projection stops scaling with the split-K plan of the compiled graph.
+    The row it stores must be the row the pair stores, which rounds the rank row and
+    the forget/gain row to BF16 at the same two points, and it must stay within one
+    BF16 step of a float64 reference of the pair.
+    """
+    from hyperflare_recipes.recipes.inkling2.loop import RANK_PROJECTION_MAX_TOKENS
+
+    device = torch.device("cuda:0")
+    hidden, rank, num_streams, tokens = 512, 32, 4, RANK_PROJECTION_MAX_TOKENS
+    weights = _gate_weights(device, hidden, rank, 1400)
+    norm = torch.randn(hidden, dtype=torch.bfloat16, device=device)
+    gate = PreparedMessageGate(weights, norm, stream_idx=0, num_streams=num_streams,
+                               tokens=tokens, hidden=hidden, eps=1e-6)
+    assert gate._decode_projection
+    generator = torch.Generator(device=device).manual_seed(1401)
+    cat = torch.randn(tokens, 2 * hidden, dtype=torch.bfloat16, device=device,
+                      generator=generator) * 0.1
+
+    projected = gate.project_rank(cat)
+    reference = torch.nn.functional.linear(torch.nn.functional.linear(cat, gate.down_w), gate.fg_w)
+    torch.cuda.synchronize()
+    assert torch.equal(projected, reference)
+    assert tuple(gate._rank_grid) == (rank, tokens, 1)
+    assert gate._gate_projection_grid[0] * 32 == 2 * hidden
+    rank_row = (cat.double() @ gate.down_w.double().t()).to(torch.bfloat16)
+    expected = (rank_row.double() @ gate.fg_w.double().t()).to(torch.bfloat16)
+    assert _bfloat16_steps(projected, expected) <= 1.0
+
+
+@torch.no_grad()
+@pytest.mark.usefixtures("_fp32_projection_reduction")
+def test_wide_visit_keeps_the_linear_pair():
+    """A visit above the decode row counts keeps the prepared `F.linear` pair."""
+    from hyperflare_recipes.recipes.inkling2.loop import RANK_PROJECTION_MAX_TOKENS
+
+    device = torch.device("cuda:0")
+    hidden, rank, num_streams = 256, 16, 4
+    tokens = RANK_PROJECTION_MAX_TOKENS + 1
+    weights = _gate_weights(device, hidden, rank, 1500)
+    norm = torch.randn(hidden, dtype=torch.bfloat16, device=device)
+    gate = PreparedMessageGate(weights, norm, stream_idx=0, num_streams=num_streams,
+                               tokens=tokens, hidden=hidden, eps=1e-6)
+    assert not gate._decode_projection
+    generator = torch.Generator(device=device).manual_seed(1501)
+    cat = torch.randn(tokens, 2 * hidden, dtype=torch.bfloat16, device=device,
+                      generator=generator) * 0.1
+    projected = gate.project_rank(cat)
+    reference = torch.nn.functional.linear(torch.nn.functional.linear(cat, gate.down_w), gate.fg_w)
+    torch.cuda.synchronize()
+    assert torch.equal(projected, reference)
+    assert torch.equal(gate.compute_fg(cat), reference)
+
+
+@torch.no_grad()
+@pytest.mark.usefixtures("_fp32_projection_reduction")
+def test_decode_projection_matches_the_visit_of_the_unchanged_path():
+    """The whole decode gate visit keeps the bytes of the chain that runs the `F.linear` pair."""
+    device = torch.device("cuda:0")
+    hidden, rank, num_streams, tokens = 512, 32, 4, 1
+    torch.manual_seed(1600)
+    weights = _gate_weights(device, hidden, rank, 1600)
+    norm = torch.randn(hidden, dtype=torch.bfloat16, device=device)
+    gate = PreparedMessageGate(weights, norm, stream_idx=0, num_streams=num_streams,
+                               tokens=tokens, hidden=hidden, eps=1e-6)
+    destination = torch.randn(tokens, hidden, dtype=torch.float32, device=device) * 0.1
+    n0 = torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device) * 0.1
+    n1 = torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device) * 0.1
+    probs = torch.sigmoid(torch.randn(tokens, num_streams, dtype=torch.float32, device=device))
+    generator = torch.Generator(device=device).manual_seed(1601)
+    cat = torch.randn(tokens, 2 * hidden, dtype=torch.bfloat16, device=device,
+                      generator=generator) * 0.1
+    with_decode = gate.apply_with_cat(destination, cat, n0, n1, probs)
+    gate._decode_projection = False
+    without_decode = gate.apply_with_cat(destination, cat, n0, n1, probs)
+    torch.cuda.synchronize()
+    assert torch.equal(with_decode, without_decode)

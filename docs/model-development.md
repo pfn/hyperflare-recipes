@@ -38,6 +38,11 @@ planning/memory adjustments, startup summaries, `Plan.to_dict()`,
   `ignition.parameters` when supported, or leave them `None`.
 - Compose reusable recipe-domain groups from
   [`hyperflare_recipes/parameters.py`](../hyperflare_recipes/parameters.py):
+  - `KvCacheDtypeParameters` (`--kv-cache-dtype fp8|nvfp4|bf16`; per-recipe
+    choices come from `supported_dtypes`, covering block-16 `nvfp4_4o6k`
+    paged global KV caches on SM120/SM121 128-token-page recipes and native
+    BF16 KV caches when a picklable `bf16_rank_costs_fn` is supplied, failing
+    closed with `UsageError` when unset)
   - `NativeDenseActivationsParameters` (`--native-dense-activations`)
   - `PackedPrefillParameters` (`--packed-prefill` / `--no-packed-prefill`,
     default off, shared `W_req = 128` text-only `TERMINAL_PREFILL` catalog)
@@ -50,12 +55,17 @@ planning/memory adjustments, startup summaries, `Plan.to_dict()`,
     `--draft-body-quantization`, `--markov-head-quantization`)
   - `TieredMoeOffloadParameters` (`--enable-offload`, `--offload-only`,
     `--offload-predictor auto|learned|direct|none`,
-    `--offload-predictor-weights`, `--offload-extents-dir`): on SM120/SM121
-    packed FP4 MoE recipes, `--enable-offload` exports one unified core with
-    fixed-residency and 3-tier offload deployments sharing 4 KiB-aligned
-    routed-expert slabs (add `--offload-only` to omit the resident deployment,
+    `--offload-predictor-weights`, `--offload-extents-dir`,
+    `--offload-max-concurrency`): on SM120/SM121 packed FP4 MoE recipes,
+    `--enable-offload` exports one unified core with fixed-residency and 3-tier
+    offload deployments sharing 4 KiB-aligned routed-expert slabs. Unified
+    exports strip resident `--max-concurrency`, `--speculative-token-capacity`,
+    and `--speculative-graph-budget` for the offload deployment (clamping it to
+    concurrency `4` unless `--offload-max-concurrency N|TP:N,...` sets an
+    explicit concurrency, and clamping any larger explicit `--image-concurrency`
+    on the offload child). Add `--offload-only` to omit the resident deployment,
     which clamps omitted concurrency/speculation defaults to leaner offload
-    bounds).
+    bounds.
 - Put single-recipe options on a recipe-local `RecipeParameters` subclass via
   `param(...)`, overriding hooks (`validate`, `filter_world_sizes`,
   `adjust_weights_bytes`, `adjust_rank_costs`, `manifest_parameters`,
@@ -82,8 +92,10 @@ independently without a shared model framework:
     (`ConcurrentProjectionChain`) manage auxiliary-stream forks and joins with
     explicit pending records exposed to Inductor. `ConcurrentSharedExpert(...,
     defer_launch=True)` records routed kernels before shared kernels; measure
-    both orderings in the complete model graph (DeepSeek V4.1 records shared
-    first at 1–4 rows and routed first at larger capacities, but crossovers are
+    both orderings in the complete model graph (DeepSeek V4.1 completes the
+    router projection on the main stream before forking the shared expert,
+    recording routed kernels ahead of shared kernels at 1–4 and 65–128 rows and
+    shared kernels ahead of routed kernels at 5–64 rows; crossovers are
     geometry-dependent).
   - `mhc.py` (`PreparedMHC`) supports fused post/pre hyperconnection mixing;
     `vocabulary.py` (`PreparedVocabularyProjection`) shards contiguous
@@ -103,7 +115,26 @@ independently without a shared model framework:
   [`packed-prefill-design.md`](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/packed-prefill-design.md))
   and shared `MIXED` prompt/decode batching. `steering.py` implements
   per-request subspace steering sidecars driven by
-  `core_parameters.steering_scale` in `[0, 1]`.
+  `core_parameters.steering_scale` in `[0, 1]`. Schema v2 admits rank 1..3
+  orthonormal write bases with scalar or per-direction vector `strength` and an
+  optional unnormalized `read_basis` for `post_o_proj` reduced-output reads.
+  Projection-input reads through `pre_o_proj` are designed, not implemented.
+  [Qwen3.8 Flash Next and Qwen4-35B-A3B](models/qwen38.md#attention-output-steering)
+  bound both scalar and vector strengths to `[0, 2]` for v2 and retain the
+  uncapped scalar for rank-2 v1 files. Declare the sidecar tensors as weights
+  and include the file digest in target weight identity so a rebuild cannot
+  reuse different directions from the same path.
+  `grammar_delivery.py` (`attach_recipe_grammar_delivery`,
+  `resolve_grammar_delivery`, `grammar_delivery_enabled`) sizes
+  `max_packed_rows` across recipe speculative shape catalogs and attaches
+  asynchronous in-graph grammar delivery onto `DeviceRequestState`; single-rank
+  recipes that already allocate a `ReadinessTimings` table (such as `qwen38`
+  PLE/Tether PLE and `deepseek41` Engram) reserve a disjoint `readiness_interval`
+  for grammar readiness. Pass `shard=shard` uniformly across recipe bootstraps
+  so multi-rank exports (`shard.world_size > 1`) omit
+  `Execution.grammar_delivery` (and any extra readiness interval) and stay on
+  synchronous grammar delivery, matching Helios's single-rank
+  `grammar_delivery` topology contract.
 - **Mixed rank catalogs during TP tuning:** When ranks hold unequal local
   catalogs on identical devices with matching scratch limits,
   `RecordedPreparationSession._mixed_tuning_batches` exchanges dependency-closed
@@ -168,10 +199,11 @@ FLARE_TEST_TEMPLATE_DIR=/tmp/flare-test-templates \
 Comparative serving benchmarks against other runtimes must use exported cores
 through `flare run` (never `ignition debug-serve`). Within this repository, use:
 
-- **`ignition bench MODEL`:** Supported on `qwen3.8-27b`, `kimi-k3.1-pro`, and
-  `nemotron-bolt-24gb` (`benchmark_world_sizes` on `Recipe`); times complete
-  speculative rounds or `--prefill --prefill-chunk-size N` chunks with CUDA
-  events without export or HTTP ([benchmark CLI](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/cli-design.md#gpu-graph-latency-benchmark)).
+- **`ignition bench MODEL`:** Supported on `qwen3.8-27b`, `qwen3.5-4b` and
+  `qwen3.5-9b` (`--prefill` only), `kimi-k3.1-pro`, and `nemotron-bolt-24gb`
+  (`benchmark_world_sizes` on `Recipe`); times complete speculative rounds or
+  `--prefill --prefill-chunk-size N` chunks with CUDA events without export or
+  HTTP ([benchmark CLI](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/cli-design.md#gpu-graph-latency-benchmark)).
 - **`qualify/gpu_replay.py` and `qualify/replay_floor.py`:** Measure complete
   multi-rank GPU graph duration (including vocabulary projection, collectives,
   and sampling) and replay floor. `--check-compiled` compares logits, completion

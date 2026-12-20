@@ -17,7 +17,7 @@ PAGE_TOKENS = 64
 
 try:
     from ignition.parameters import SpeculationParameters, VisionParameters
-    from hyperflare_recipes.parameters import DraftQuantizationParameters
+    from hyperflare_recipes.parameters import DraftQuantizationParameters, OnlineMXFP8Parameters
     from hyperflare_recipes.recipes.inkling2.recipe import Inkling2Parameters
 
     _HAS_RECIPE_PARAMETERS = True
@@ -138,6 +138,7 @@ if _HAS_RECIPE_PARAMETERS:
             max_concurrency=32,
             max_concurrency_limit=32,
             prefill_chunk=8192,
+            kv_cache_dtype=None,
             autotune_effort="off",
             compiled_forwards=False,
             speculation=SpeculationParameters(
@@ -148,6 +149,12 @@ if _HAS_RECIPE_PARAMETERS:
                 graph_budget=32,
             ),
             vision=VisionParameters(separable_encoder=True),
+            online_mxfp8=OnlineMXFP8Parameters(
+                supported_scopes=("all", "with-vocabulary-head"),
+                default_scope="all",
+                inherit_draft_body_methods=("dflash2",),
+                inherit_draft_body_scopes=("all", "with-vocabulary-head"),
+            ),
             draft_quantization=DraftQuantizationParameters(
                 draft_head_quantization="mxfp8",
                 markov_head_quantization="nvfp4",

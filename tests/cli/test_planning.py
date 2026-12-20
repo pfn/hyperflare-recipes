@@ -191,15 +191,17 @@ def test_vocabulary_sampling_and_row_shard_accept_sm121_tp3_hosts():
 
 
 @pytest.mark.parametrize("filtering", [{"ranges": {"top_p": SamplingRange(.95, 1.)}}, {"top_p": .95},
-                                       {"top_k": 20}, {"min_p": .05}])
-def test_vocabulary_sampling_rejects_declared_token_filtering(filtering):
+                                       {"top_k": 20}, {"min_p": .05},
+                                       {"top_k": 1000, "top_p": .95, "min_p": .01}])
+def test_vocabulary_sampling_plans_declared_token_filtering(filtering):
     from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
 
     params = replace(RECIPE.parameters, max_concurrency=4, vocabulary_parallel_sampling=True)
     gpus = tuple(gpu(i, 140) for i in range(4))
     filtered = replace(RECIPE, sampling_defaults=replace(RECIPE.sampling_defaults, **filtering))
-    with pytest.raises(UsageError, match="without top-k, top-p, or min-p filtering"):
-        derive(model=filtered, gpus=gpus, parameters=params)
+    plan = derive(model=filtered, gpus=gpus, parameters=params, selected=(0, 1, 2, 3))
+    assert plan.world_size == 4
+    assert plan.parameters.vocabulary_parallel_sampling
 
 
 @pytest.mark.parametrize("draft,markov", [(None, None), ("nvfp4", None), (None, "nvfp4"),
@@ -528,6 +530,8 @@ def test_cli_plan_resolves_recipe_configuration_and_flag_defaults(tmp_path, mode
         (4, 4096, 32) if model.recipe.name == "muse_spark" else
         (8, 8192, 64) if model.recipe.name == "inkling2_mini" else
         (8, 4096, 128) if model.recipe.name in ("inkling2", "ergo", "muse_glimmer_nvfp4") else
+        (8, 4096, 128) if model.recipe.name in ("inkling2", "ergo") else
+        (8, 4096, 64) if model.recipe.name in ("ergo_parallax", "mistral5") else
         (32, 8192, 256) if model.recipe.name == "inkling2_parallax" else (32, 4096, 128)
     )
     if expected is None:
@@ -592,6 +596,7 @@ def test_kimi_expert_scale_compression_preserves_cli_plan_capacity(tmp_path, mod
     plan = preparation.derive(configuration, model, host, gpus=comp_args.gpus,
                               parameters=preparation.resolve_parameters(model, comp_args, configuration))
 
+    assert default.parameters.expert_scale_compression.encoding == default.to_dict()["expert_scale_compression"] == "csf"
     assert plan.parameters.expert_scale_compression.encoding == plan.to_dict()["expert_scale_compression"] == "csf"
     assert (plan.world_size, plan.concurrency, plan.prefill_chunk) == (16, 8, 4096)
     assert (plan.speculation is not None) is drafting
@@ -599,6 +604,15 @@ def test_kimi_expert_scale_compression_preserves_cli_plan_capacity(tmp_path, mod
         assert plan.speculative_token_capacity == 64
     assert (plan.weights_bytes, plan.pages, plan.cache_states) == (
         default.weights_bytes, default.pages, default.cache_states)
+
+    native_args = parse_args(["export", alias, "--gpus", "0-15", "--max-concurrency", "8",
+                              "--prefill-chunk-size", "4096", *flags, "--expert-scale-compression", "native"],
+                             recipes=recipes())
+    native = preparation.derive(configuration, model, host, gpus=native_args.gpus,
+                                parameters=preparation.resolve_parameters(model, native_args, configuration))
+    assert native.parameters.expert_scale_compression.encoding is None
+    assert native.to_dict()["expert_scale_compression"] is None
+    assert native.weights_bytes > default.weights_bytes
 
 
 @pytest.mark.parametrize("alias,scope", [("kimi-k3", "all"), ("kimi-k3.1-pro", "kda-input")])
@@ -631,7 +645,7 @@ def test_kimi_online_mxfp8_recipe_default_reaches_cli_plan_and_metadata(tmp_path
     assert plan.to_dict()["online_mxfp8_scope"] == expected_scope
     assert (plan.world_size, plan.concurrency, plan.prefill_chunk, plan.image_concurrency) == (16, 4, 4096, 4)
     assert not plan.language_model_only and plan.max_images == recipe.max_images
-    assert plan.parameters.expert_scale_compression.encoding is None
+    assert plan.parameters.expert_scale_compression.encoding == "csf"
     assert (plan.speculation is not None) is drafting
     if drafting:
         assert plan.speculation.draft_tokens == 7
@@ -1193,7 +1207,13 @@ def test_every_recipe_inherits_base_config_and_forwards_shared_plan_fields(monke
     from importlib import import_module
     from ignition.preparation.bootstrap import BasePreparationConfig
 
-    bootstrap_name = {"kimi31": "kimi3", "inkling2_mini": "inkling2", "qwen4_35b": "qwen38"}.get(recipe.name, recipe.name)
+    bootstrap_name = {
+        "kimi31": "kimi3",
+        "inkling2_mini": "inkling2",
+        "qwen4_35b": "qwen38",
+        "qwen35_dense": "qwen38_dense",
+        "qwen35_08b": "qwen38_dense",
+    }.get(recipe.name, recipe.name)
     bootstrap = import_module(f"hyperflare_recipes.recipes.{bootstrap_name}.bootstrap")
     assert issubclass(bootstrap.PreparationConfig, BasePreparationConfig)
 

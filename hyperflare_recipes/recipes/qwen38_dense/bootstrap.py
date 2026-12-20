@@ -4,7 +4,6 @@
 
 """Prepare a single-GPU dense Qwen text and image graph catalog with device-resident state."""
 
-import contextlib
 from dataclasses import dataclass, field, fields as dataclass_fields, replace
 from functools import partial
 import hashlib
@@ -45,6 +44,7 @@ from hyperflare_recipes.components.packed_prefill import (
     require_packed_prefill_support,
 )
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, RotaryBatchInputs, prepare_batch
+from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.paged_resume import PreparedResume
@@ -56,6 +56,8 @@ from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
 from hyperflare_recipes.components.image_specs import QWEN38_DENSE_IMAGE_SPEC
+from hyperflare_recipes.components.frontend_assets import verified_file_asset
+from ignition.declaration import SamplingDefaults
 from ignition.preparation.frontend import annotated_template_asset, prepare_frontend
 from ignition.preparation import runtime_core_pb2 as contract_proto
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
@@ -73,6 +75,7 @@ from hyperflare_recipes.recipes.qwen38.vision import PreparedVision, VisionMetad
 from .config import PAGE_TOKENS
 from .contract import PATCH_CAPACITIES, prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch
+from .frontend import chat_template_asset, chat_template_patch
 from .pool import ContinuationPool, continuation_layout, page_bytes
 from .vision_state import (
     FEATURES, IMAGE_TOKEN_ID, PreparedVisionGeneration, VisionInputs, vision_math_mode,
@@ -97,6 +100,7 @@ class PreparationConfig(BasePreparationConfig):
     device: int = 0
     benchmark_selection: BenchmarkSelection | None = None
     draft_snapshot: Path | None = None
+    sampling_defaults: SamplingDefaults | dict | None = None
 
     @property
     def native_dense_activations(self) -> bool:
@@ -163,6 +167,8 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self):
         if not isinstance(self.parameters, Qwen38DenseParameters):
             raise TypeError("Qwen 3.8 Dense PreparationConfig requires Qwen38DenseParameters")
+        if self.sampling_defaults is not None and not isinstance(self.sampling_defaults, (SamplingDefaults, dict)):
+            raise TypeError("Qwen dense PreparationConfig requires SamplingDefaults or dict")
         if self.mtp_only and (not self.mtp
                 or max(self.speculative_widths, default=1) <= 1 or self.speculative_fixed_width == 1):
             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
@@ -304,28 +310,66 @@ def _declared_weight_roots(weights):
     return roots, components
 
 
+def _chat_template_asset(snapshot: Path):
+    """Load and annotate the checkpoint chat template by matching bundled patch source SHA-256."""
+    source = (Path(snapshot) / "chat_template.jinja").read_bytes()
+    return annotated_template_asset(source, chat_template_patch(source))
+
+
+def _declared_weight_aliases(weights):
+    """Declare a tied vocabulary head alias when head shares embed_tokens.weight storage."""
+    embed = getattr(weights.tree, "embed_tokens", None)
+    embed_weight = None if embed is None else getattr(embed, "weight", None)
+    if isinstance(weights.head, torch.Tensor) and embed_weight is not None and weights.head is embed_weight:
+        return (("head", "embedding.weight"),)
+    return ()
+
+
+_weight_aliases = _declared_weight_aliases
+
+
+def _resolve_sampling_defaults(config: PreparationConfig, model_config) -> dict:
+    """Resolve explicit sampling defaults or match canonical 27B/0.8B geometry fail-closed."""
+    if config.sampling_defaults is not None:
+        if isinstance(config.sampling_defaults, SamplingDefaults):
+            return config.sampling_defaults.as_dict()
+        return dict(config.sampling_defaults)
+    from .recipe import (
+        CANONICAL_08B_GEOMETRY,
+        CANONICAL_27B_GEOMETRY,
+        QWEN35_08B_RECIPE,
+        _text_config_geometry,
+    )
+
+    geometry = _text_config_geometry(model_config.text)
+    if geometry == CANONICAL_27B_GEOMETRY:
+        return RECIPE.sampling_defaults.as_dict()
+    if geometry == CANONICAL_08B_GEOMETRY:
+        return QWEN35_08B_RECIPE.sampling_defaults.as_dict()
+    raise ValueError(f"sampling_defaults must be provided for non-canonical Qwen dense geometry {geometry}")
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare(snapshot, config, *, progress=None, core_storage):
-    from .recipe import RECIPE
+    from hyperflare_recipes.components.model import validate_max_position_embeddings
 
     snapshot = Path(snapshot).resolve()
     device = torch.device("cuda", config.device)
     torch.cuda.set_device(device)
+    draft_snapshot = Path(config.draft_snapshot).resolve() if config.mtp else None
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
+        validate_max_position_embeddings(snapshot, config.context, recipe="Qwen3.8 Dense")
         if config.mtp:
-            from hyperflare_recipes.components.model import validate_max_position_embeddings
-
-            validate_max_position_embeddings(config.draft_snapshot, config.context, recipe="Qwen3.8 Dense DFlash2")
-        draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(config.draft_snapshot).shards]
+            validate_max_position_embeddings(draft_snapshot, config.context, recipe="Qwen3.8 Dense DFlash2")
+        draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(draft_snapshot).shards]
                          if config.mtp else [])
-    transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
-    weights = ModelWeights.load(manifest, device, progress=progress, mtp=config.mtp,
-        draft_snapshot=config.draft_snapshot, online_mxfp8=config.online_mxfp8,
-        draft_head_quantization=config.draft_head_quantization,
-        vision=config.image_concurrency > 0)
+    with core_storage.transient():
+        weights = ModelWeights.load(manifest, device, progress=progress, mtp=config.mtp,
+            draft_snapshot=draft_snapshot, online_mxfp8=config.online_mxfp8,
+            draft_head_quantization=config.draft_head_quantization,
+            vision=config.image_concurrency > 0)
     release_unused()
     study_widths = (() if config.benchmark_selection is None
                     else config.benchmark_selection.selected_study_widths)
@@ -361,6 +405,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
         frame = torch.zeros(1, dtype=torch.int32, device=device)
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
+        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame, shard=weights.shard)
         mixed_completions = (completion.private(), completion.private()) if config.mixed_shapes else None
         coordinator = None
         identity = session_identity(config=weights.config.text,
@@ -607,7 +652,14 @@ def prepare(snapshot, config, *, progress=None, core_storage):
 
             owners = []
             for capacity in reversed(patches):
-                s = VisionScratch.allocate(capacity, device, weights.config.vision["out_hidden_size"])
+                s = VisionScratch.allocate(
+                    capacity,
+                    device,
+                    weights.config.vision["out_hidden_size"],
+                    hidden_size=weights.config.vision["hidden_size"],
+                    num_heads=weights.config.vision["num_heads"],
+                    intermediate_size=weights.config.vision["intermediate_size"],
+                )
                 with torch.device("meta"):
                     module = Qwen3_5VisionModel(Qwen3_5VisionConfig.from_dict(weights.config.vision))
                 module.eval().requires_grad_(False)
@@ -654,7 +706,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     for owner in (() if speculation is None else (speculation,)) + tuple(study_owners.values()):
         owner.release_examples()
     del prefill_storage, decode_storage, m, scratch
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
         tuning = session.tune(show_progress=progress is not None, console=stage.console)
     arena.release_preparation()
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
@@ -681,10 +733,8 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     pool.clear_for_preparation()
     torch.cuda.synchronize(device)
     release_unused()
-    assets = {role: {"path": str(snapshot / file)}
-              for role, file in (("tokenizer", "tokenizer.json"),)}
-    assets["chat_template"] = annotated_template_asset(
-        (snapshot / "chat_template.jinja").read_bytes(), Path(__file__).parents[1] / "qwen38" / "assets" / "chat_template.patch.json")
+    assets = {"tokenizer": verified_file_asset(snapshot / "tokenizer.json")}
+    assets["chat_template"] = _chat_template_asset(snapshot)
     eos = weights.config.text["eos_token_id"]
     tokenizer = json.loads((snapshot / "tokenizer_config.json").read_text())
     eos_text = tokenizer["eos_token"]
@@ -697,7 +747,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     server_config = dict(identity=identity, model_id=snapshot.name, max_sequence_tokens=config.context,
         prefill_chunk_size=config.prefill_chunk_size, pages=pages, state_rows=state_rows, snapshots=snapshots,
         page_tokens=PAGE_TOKENS, frontend=frontend,
-        sampling_defaults=RECIPE.sampling_defaults.as_dict(), assets=assets,
+        sampling_defaults=_resolve_sampling_defaults(config, weights.config), assets=assets,
         model_contract=prepare_contract(signatures, buffers, pool, vocabulary=vocabulary,
             image_slots=config.image_concurrency))
     if config.mtp and config.speculative_round_shapes:
@@ -732,7 +782,11 @@ def prepare(snapshot, config, *, progress=None, core_storage):
         state = {name: tensor for name, tensor in buffers.items() if name != "state_pool"}
         state["state_pool"] = pool.backing[:int(pool.memory_capacity[0].item())]
         state.update((f"cache.{name}", tensor[:pages]) for name, tensor in pool.pages.items())
-        state.update((f"request.{field.name}", getattr(requests, field.name)) for field in dataclass_fields(requests))
+        state.update(
+            (f"request.{field.name}", value)
+            for field in dataclass_fields(requests)
+            if isinstance(value := getattr(requests, field.name), torch.Tensor)
+        )
         if speculation is not None:
             state.update((f"speculation.rng.{field.name}", getattr(speculation.rng, field.name))
                          for field in dataclass_fields(speculation.rng))
@@ -742,8 +796,12 @@ def prepare(snapshot, config, *, progress=None, core_storage):
                      for field in dataclass_fields(study_owner.rng))
         state.update({f"study{width}.generation": study_owner.generation, f"study{width}.offset": study_owner.offset})
     roots, components = _declared_weight_roots(weights)
-    prepared = PreparedModel(rebuild_weights=declare_weights(roots, components=components, layers=()), device=config.device, graphs=graphs, buffers=buffers, signatures=signatures,
-        max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
+    prepared = PreparedModel(
+        rebuild_weights=declare_weights(
+            roots, components=components, layers=(), aliases=_declared_weight_aliases(weights),
+        ),
+        device=config.device, graphs=graphs, buffers=buffers, signatures=signatures,
+        max_active=config.max_active, grammar_delivery=grammar_delivery, session=session, server_config=server_config, memory_report=memory,
         benchmark_state=state, benchmark_pool=pool if state is not None else None,
         benchmark_requests=requests if state is not None else None,
         benchmark_observers=None if observers is None else observers.observers,

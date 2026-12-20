@@ -12,7 +12,7 @@ import pytest
 import torch
 from b12x.preparation import PreparationSession
 from b12x.sequence import ple_embedding
-from b12x.sequence._shared.disk_table import MappedHostAllocation
+from ignition.preparation.storage_views import MappedHostAllocation
 from b12x.sequence.ple_embedding.reference import lookup as reference
 from b12x.sequence.ple_hash.reference import ple_hash_packed_reference
 from cuda.bindings import driver
@@ -64,7 +64,7 @@ def test_gpu_requests_feed_resident_ple_rows(tmp_path, tokens):
         sequence=torch.zeros(1, dtype=torch.int64, device=device))
     metadata = PLEMetadata.allocate(tokens, 1, device, eos_token_id=2)
     frame = torch.zeros(1, dtype=torch.int32, device=device)
-    table.timings = ReadinessTimings.allocate(frame, 1)
+    table.timings = ReadinessTimings.allocate(frame, 1, enabled=True)
     output = torch.empty((tokens, 2560), dtype=torch.bfloat16, device=device)
     staging_w = torch.empty_like(table.weights, device="cpu", pin_memory=True)
     staging_s = torch.empty_like(table.scales, device="cpu", pin_memory=True)

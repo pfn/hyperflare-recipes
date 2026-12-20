@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import itertools
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -284,6 +285,7 @@ def _op_tile_prepare(
     hidden_size: int = 0,
     i_atom: int = 0,
     n64_repack: int = 0,
+    canonical_presplit: int = 0,
 ) -> None:
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     wait_n_cmds = _wait_n_cmds_read(active_reads)
@@ -314,7 +316,7 @@ def _op_tile_prepare(
         layer_scales[0], layer_scales[1], layer_scales[2], layer_scales[3],
         layer, num_experts, slab_bytes, b_w1, b_w2, b_w1s, b_w2s,
         v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, v_unpk, wait_n_cmds,
-        atoms_per_expert, atom_bytes, sfb_bytes, hidden_size, i_atom, n64_repack,
+        atoms_per_expert, atom_bytes, sfb_bytes, hidden_size, i_atom, n64_repack, canonical_presplit,
     )
 
 
@@ -325,6 +327,7 @@ def _fake_tile_prepare(
     layer, num_experts, s_active, tile_start, tile_end,
     slab_bytes, b_w1, b_w2, b_w1s, b_w2s, cache_dir,
     atoms_per_expert=0, atom_bytes=0, sfb_bytes=0, hidden_size=0, i_atom=0, n64_repack=0,
+    canonical_presplit=0,
 ) -> None:
     pass
 
@@ -728,6 +731,7 @@ def _op_wait_and_gather(
     hidden_size: int = 0,
     i_atom: int = 0,
     n64_repack: int = 0,
+    canonical_presplit: int = 0,
 ) -> None:
     del local_ids_dep, pred_order_dep
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, _r_fmt, v_unpk, _comp_expected = _canonical_state_reads(state_reads)
@@ -742,7 +746,7 @@ def _op_wait_and_gather(
         layer_scales[0], layer_scales[1], layer_scales[2], layer_scales[3],
         layer, num_experts, slab_bytes, b_w1, b_w2, b_w1s, b_w2s,
         v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, v_unpk, _wait_n_cmds_read(active_reads),
-        atoms_per_expert, atom_bytes, sfb_bytes, hidden_size, i_atom, n64_repack,
+        atoms_per_expert, atom_bytes, sfb_bytes, hidden_size, i_atom, n64_repack, canonical_presplit,
     )
 
 
@@ -751,6 +755,7 @@ def _fake_wait_and_gather(
     dir_meta, state_reads, device_pool, active_count, active_reads, staging, layer_scales, local_ids_dep, pred_order_dep,
     layer, num_experts, slab_bytes, b_w1, b_w2, b_w1s, b_w2s, cache_dir,
     atoms_per_expert=0, atom_bytes=0, sfb_bytes=0, hidden_size=0, i_atom=0, n64_repack=0,
+    canonical_presplit=0,
 ) -> None:
     pass
 
@@ -1258,3 +1263,260 @@ def _op_add_bf16_if_active(
 @_op_add_bf16_if_active.register_fake
 def _fake_add_bf16_if_active(dst, src, active_flag, cache_dir) -> None:
     pass
+
+
+def _validate_csf_destination(csf_destination: int) -> int:
+    if csf_destination not in (0, 1):
+        raise ValueError(f"unsupported resident CSF destination {csf_destination!r}; expected 0 or 1")
+    return int(csf_destination)
+
+
+def _nvfp4_csf_plane(
+    data: torch.Tensor,
+    *,
+    rows: int,
+    columns: int,
+    num_experts: int,
+    csf_destination: int,
+    payload_cls: Any,
+    plane_cls: Any,
+):
+    dest = _validate_csf_destination(csf_destination)
+    payload = payload_cls(
+        data,
+        rows=rows,
+        columns=columns,
+        num_experts=num_experts,
+        quantization="nvfp4",
+        native_codes=True,
+        group_record_bytes=3,
+        destination=dest,
+        sections=1,
+    )
+    return plane_cls(payload, layout=1) if dest == 1 else plane_cls(payload)
+
+
+@torch.library.custom_op(
+    "flare::tiered_moe_expand_csf_scales",
+    mutates_args=("valid_active_ids", "stg_w1s", "stg_w2s", "exp_w1s", "exp_w2s"),
+)
+def _op_expand_csf_scales(
+    csf_w1s_view: torch.Tensor,
+    csf_w2s_view: torch.Tensor,
+    active_count: torch.Tensor,
+    active_expert_ids: torch.Tensor,
+    gather_src_slots: torch.Tensor,
+    valid_active_ids: torch.Tensor,
+    stg_w1s: torch.Tensor,
+    stg_w2s: torch.Tensor,
+    exp_w1s: torch.Tensor,
+    exp_w2s: torch.Tensor,
+    num_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    w1_rows: int,
+    s_active: int,
+    cache_dir: str,
+    csf_destination: int = 0,
+) -> None:
+    from b12x._lib.quant.csf_blocks import (
+        BlockStorageLayout,
+        CsfBlockPayload,
+        Nvfp4CompactBlockPlane,
+    )
+    from b12x._lib.quant.nvfp4_csf import compile_nvfp4_csf_pair, decode_nvfp4_csf_pair
+
+    dest = _validate_csf_destination(csf_destination)
+
+    def _full_plane(view: torch.Tensor, rows: int, cols: int):
+        layout = BlockStorageLayout(rows, cols, num_experts, "nvfp4", group_records=True)
+        storage = view.untyped_storage()
+        avail = storage.nbytes() - view.storage_offset()
+        # Expose the full exception tail beyond the uniform prefix view and fail closed above 1 GiB.
+        max_len = min(avail, layout.source_records + num_experts * rows * cols * 3)
+        if max_len > (1 << 30):
+            raise ValueError(f"CSF scale plane byte length {max_len} exceeds 1 GiB limit ({1 << 30})")
+        full = torch.empty(0, dtype=torch.uint8, device=view.device).set_(
+            storage, view.storage_offset(), (max_len,)
+        )
+        return _nvfp4_csf_plane(
+            full,
+            rows=rows,
+            columns=cols,
+            num_experts=num_experts,
+            csf_destination=dest,
+            payload_cls=CsfBlockPayload,
+            plane_cls=Nvfp4CompactBlockPlane,
+        )
+
+    mod = _kernel_mod(cache_dir)
+    mod.tiered_moe_mask_csf_active_ids(
+        active_count, active_expert_ids, gather_src_slots, valid_active_ids, s_active
+    )
+    w1_cols = hidden_size // 16
+    if csf_destination == 1:
+        expected_exp_w1s_numel = num_experts * w1_rows * w1_cols
+    else:
+        expected_exp_w1s_numel = (
+            num_experts * (((w1_rows + 127) // 128) * 128) * (((w1_cols + 3) // 4) * 4)
+        )
+    if w1_rows not in (intermediate_size, 2 * intermediate_size) or (
+        int(exp_w1s.numel()) != expected_exp_w1s_numel
+    ):
+        layout_desc = "MMA-packed W4A16" if csf_destination == 1 else "padded F8_128x4"
+        raise ValueError(
+            f"exp_w1s element count {exp_w1s.numel()} does not match {layout_desc} "
+            f"NVFP4 scales ({expected_exp_w1s_numel}) for "
+            f"(num_experts={num_experts}, w1_rows={w1_rows}, inter={intermediate_size}, hidden={hidden_size})"
+        )
+    p1 = _full_plane(csf_w1s_view, w1_rows, w1_cols)
+    p2 = _full_plane(csf_w2s_view, hidden_size, intermediate_size // 16)
+    prog = compile_nvfp4_csf_pair(p1.geometry, p2.geometry, False)
+    decode_nvfp4_csf_pair(p1, p2, valid_active_ids[:s_active], exp_w1s, exp_w2s, mode=1, program=prog)
+    mod.tiered_moe_gather_csf_scales(
+        active_count,
+        active_expert_ids,
+        gather_src_slots,
+        exp_w1s,
+        exp_w2s,
+        stg_w1s,
+        stg_w2s,
+        num_experts,
+        s_active,
+    )
+
+
+@_op_expand_csf_scales.register_fake
+def _fake_expand_csf_scales(
+    csf_w1s_view,
+    csf_w2s_view,
+    active_count,
+    active_expert_ids,
+    gather_src_slots,
+    valid_active_ids,
+    stg_w1s,
+    stg_w2s,
+    exp_w1s,
+    exp_w2s,
+    num_experts,
+    hidden_size,
+    intermediate_size,
+    w1_rows,
+    s_active,
+    cache_dir,
+    csf_destination=0,
+) -> None:
+    pass
+
+
+class _RetainedProgramHandle:
+    """Picklable wrapper holding retained compiled programs for staged CSF expansion."""
+
+    def __init__(self, retained: Any) -> None:
+        self._retained = retained
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {"_retained": None}
+
+
+_UNGATED_MOE_ACTIVATIONS = frozenset({"relu2"})
+_GATED_MOE_ACTIVATIONS = frozenset({"silu", "situ", "geglu", "swigluoai_uninterleave"})
+
+
+def nvfp4_w1_rows(activation: str, inter: int) -> int | None:
+    """Return logical FC1 weight row count for a supported MoE activation, or None when unknown."""
+    act = str(activation)
+    if act in _UNGATED_MOE_ACTIVATIONS:
+        return int(inter)
+    if act in _GATED_MOE_ACTIVATIONS:
+        return 2 * int(inter)
+    return None
+
+
+def require_nvfp4_w1_rows(activation: str, inter: int) -> int:
+    """Return logical FC1 weight row count for a supported MoE activation, raising on unknown values."""
+    rows = nvfp4_w1_rows(activation, inter)
+    if rows is None:
+        raise ValueError(f"unsupported MoE activation for resident CSF scales: {activation!r}")
+    return rows
+
+
+def validate_and_slice_resident_csf(
+    w1_csf: torch.Tensor,
+    w2_csf: torch.Tensor,
+    *,
+    hidden: int,
+    inter: int,
+    num_experts: int,
+    device: torch.device,
+    activation: str = "silu",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Validate resident CSF scale allocations and return uniform-shape prefix views."""
+    from b12x._lib.quant.csf_blocks import BlockStorageLayout
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import validate_nvfp4_decode_tc_csf_storage
+
+    w1_rows = require_nvfp4_w1_rows(activation, inter)
+    validate_nvfp4_decode_tc_csf_storage(
+        w1_csf,
+        rows=w1_rows,
+        columns=hidden // 16,
+        num_experts=num_experts,
+        device=device,
+        name="w1_csf",
+    )
+    validate_nvfp4_decode_tc_csf_storage(
+        w2_csf,
+        rows=hidden,
+        columns=inter // 16,
+        num_experts=num_experts,
+        device=device,
+        name="w2_csf",
+    )
+    csf1_layout = BlockStorageLayout(
+        w1_rows, hidden // 16, num_experts, "nvfp4", group_records=True
+    )
+    csf2_layout = BlockStorageLayout(
+        hidden, inter // 16, num_experts, "nvfp4", group_records=True
+    )
+    return w1_csf[: csf1_layout.source_records], w2_csf[: csf2_layout.source_records]
+
+
+def precompile_staged_csf_scales(
+    w1_csf: torch.Tensor,
+    w2_csf: torch.Tensor,
+    *,
+    hidden: int,
+    inter: int,
+    num_experts: int,
+    activation: str = "silu",
+    csf_destination: int = 0,
+) -> _RetainedProgramHandle:
+    """Precompile and retain the staged CSF pair decompression kernel outside CUDA graph capture."""
+    from b12x._lib.compile_plan import retain_compiled_programs
+    from b12x._lib.quant.csf_blocks import CsfBlockPayload, Nvfp4CompactBlockPlane
+    from b12x._lib.quant.nvfp4_csf import compile_nvfp4_csf_pair
+
+    dest = _validate_csf_destination(csf_destination)
+    w1_rows = require_nvfp4_w1_rows(activation, inter)
+    p1 = _nvfp4_csf_plane(
+        w1_csf,
+        rows=w1_rows,
+        columns=hidden // 16,
+        num_experts=num_experts,
+        csf_destination=dest,
+        payload_cls=CsfBlockPayload,
+        plane_cls=Nvfp4CompactBlockPlane,
+    )
+    p2 = _nvfp4_csf_plane(
+        w2_csf,
+        rows=hidden,
+        columns=inter // 16,
+        num_experts=num_experts,
+        csf_destination=dest,
+        payload_cls=CsfBlockPayload,
+        plane_cls=Nvfp4CompactBlockPlane,
+    )
+    with retain_compiled_programs() as retained:
+        prog = compile_nvfp4_csf_pair(p1.geometry, p2.geometry, False)
+        retained.owners[id(prog)] = prog
+    return _RetainedProgramHandle(retained)

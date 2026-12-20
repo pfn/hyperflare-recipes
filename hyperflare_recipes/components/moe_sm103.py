@@ -863,13 +863,27 @@ class Sm103RoutedExperts:
     def __init__(self, source, experts: Sm103Experts, ids, weights, output, *, session, name: str,
                  workspace: ScratchArena | torch.Tensor | None = None,
                  router_plan=None, a4_prefill=False, a4_prefill_terms: int | None = None,
-                 router=None, route_output=None, reserve_sms: int = 0):
-        from hyperflare_recipes.components.moe import RouterScratch
+                 router=None, route_output=None, reserve_sms: int = 0,
+                 exact_reserve_sms: bool = False, prequant_mxfp8: bool = False,
+                 weight_pack: str | None = None):
+        from hyperflare_recipes.components.moe import RouterScratch, resolve_moe_reserve_sms
 
-        if isinstance(reserve_sms, bool) or not isinstance(reserve_sms, int) or reserve_sms < 0:
-            raise ValueError("reserve_sms must be a non-negative integer")
-        if isinstance(workspace, ScratchArena):
-            reserve_sms = workspace.resolve_reserve_sms(reserve_sms)
+        # Accepted for PreparedRoutedExperts.__new__ dispatch parity; SM103
+        # NVFP4/W4A16 routed experts consume BF16 activations directly.
+        del prequant_mxfp8
+        if weight_pack is not None:
+            from hyperflare_recipes.components.weights import (
+                W4A8_WEIGHT_PACK_STANDARD,
+                normalize_w4a8_weight_pack,
+            )
+
+            if normalize_w4a8_weight_pack(weight_pack) != W4A8_WEIGHT_PACK_STANDARD:
+                raise ValueError("SM103 routed experts do not support W4A8 canonical_presplit weight packing")
+        self.w4a8_weight_pack = None
+
+        reserve_sms = resolve_moe_reserve_sms(
+            workspace, reserve_sms, exact_reserve_sms=bool(exact_reserve_sms)
+        )
 
         if a4_prefill or a4_prefill_terms is not None:
             raise ValueError("SM103 routed experts do not provide A4 prefill for A16 experts")
@@ -897,7 +911,6 @@ class Sm103RoutedExperts:
 
         def prepare_call(state):
             scratch = planned_scratch(plan.memory_requirements().scratch, workspace)
-            self.scratch = scratch
             binding = _bind(plan, state, source, ids, weights, output, scratch)
             return PreparedCall(run=binding.run, owners=prime_owners(workspace, scratch, binding))
 

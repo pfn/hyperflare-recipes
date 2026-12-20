@@ -10,6 +10,7 @@ import sys
 import time
 
 import pytest
+import torch
 
 
 @pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
@@ -144,6 +145,34 @@ def mailbox_storage():
     with CoreStorage(device=0) as storage:
         assert storage.HOST_BASE == storage._snapshot()["host_base"] == CoreStorage.HOST_BASE
         yield storage
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+                    reason="requires an explicitly assigned CUDA device")
+def test_declaration_scratch_mapping_restore_and_retirement(mailbox_storage):
+    from hyperflare_recipes.fixtures.resources import tensor_byte_span, vmm_span_is_backed
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import _defer_declaration_scratch
+
+    device = torch.device("cuda", mailbox_storage.device)
+    pool = mailbox_storage.scratch_pool()
+    with pool:
+        scratch = torch.full((4 << 20,), 7, dtype=torch.uint8, device=device)
+    lo, hi, _, _ = tensor_byte_span(scratch)
+    assert vmm_span_is_backed(lo, hi)
+    with pytest.raises(RuntimeError, match="tuning interrupted"):
+        with _defer_declaration_scratch(device, (pool,), None):
+            assert pool.unbacked and not vmm_span_is_backed(lo, hi)
+            raise RuntimeError("tuning interrupted")
+    assert not pool.unbacked and scratch.data_ptr() == lo
+    assert vmm_span_is_backed(lo, hi)
+    assert scratch.count_nonzero().item() == 0
+
+    with _defer_declaration_scratch(device, (pool,), None):
+        assert pool.unbacked and not vmm_span_is_backed(lo, hi)
+        del scratch
+    assert pool.pool is None and not pool.unbacked
+    assert not vmm_span_is_backed(lo, hi)
+    assert mailbox_storage.error is None
 
 
 @pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
@@ -313,7 +342,10 @@ with CoreStorage(device=0) as storage:
     graphs, _ = capture_forwards({'sum': forward}, {}, session=Session(), device=source.device,
         stream=torch.cuda.Stream(), pool=storage.graph_pool.id, compile_decoder=False,
         warmup_storage=storage)
-    persistent_warmup = {storage._warmup_pool.id} if storage._warmup_pool is not None else set()
+    persistent_warmup = {
+        pool.id for pool in (storage._warmup_pool, getattr(storage, '_cublas_workspace_pool', None))
+        if pool is not None
+    }
     warmup_pools = storage._preparation_pools - existing - persistent_warmup
     assert storage._warmup_pool is not None
     assert warmup_pools
@@ -480,7 +512,7 @@ def test_transient_pool_bounds_ascending_and_descending_sizes(mailbox_storage):
 
 @pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
                     reason="requires an explicitly assigned CUDA device")
-def test_transient_retention_preserves_live_segment_extents(mailbox_storage):
+def test_transient_retention_reuses_segments_and_rejects_pinned_allocations(mailbox_storage):
     import gc
     import torch
 
@@ -495,13 +527,15 @@ def test_transient_retention_preserves_live_segment_extents(mailbox_storage):
             with storage.transient(allow_pinned=True):
                 pass
     pinned = None
-    with pytest.raises(RuntimeError, match="pinned allocation"):
-        with storage.retain_transient_backing():
-            with storage.transient():
-                pinned = torch.empty(block_size, dtype=torch.uint8, device="cuda")
-    del pinned
-    gc.collect()
-    torch.cuda.empty_cache()
+    with storage.retain_transient_backing():
+        try:
+            with pytest.raises(RuntimeError, match="pinned allocation"):
+                with storage.transient():
+                    pinned = torch.empty(block_size, dtype=torch.uint8, device="cuda")
+        finally:
+            del pinned
+            gc.collect()
+            torch.cuda.empty_cache()
     snapshot = storage._snapshot()
     assert snapshot["retained_handles"] == 0
     assert snapshot["retained_reference_bytes"] == 0
@@ -512,6 +546,56 @@ def test_transient_retention_preserves_live_segment_extents(mailbox_storage):
     # and reports block padding as unused until the pinned tensor is released.
     segment_address = None
     segment_extent = None
+    with storage.retain_transient_backing():
+        with storage.transient():
+            temporary = torch.empty(larger_size, dtype=torch.uint8, device="cuda")
+            segment_address = temporary.data_ptr()
+            segment, = (item for item in torch.cuda.memory_snapshot()
+                        if item["address"] == segment_address)
+            segment_extent = segment["total_size"]
+            assert storage.mappings[segment_address].nbytes == segment_extent
+            del temporary
+        with storage.transient():
+            prefix = torch.empty(block_size, dtype=torch.uint8, device="cuda")
+            live = torch.full((smaller_size,), 19, dtype=torch.uint8, device="cuda")
+            live_address = live.data_ptr()
+            live_segment, = (item for item in torch.cuda.memory_snapshot()
+                             if item["address"] <= live_address < item["address"] + item["total_size"]
+                             and tuple(item["segment_pool_id"]) == tuple(storage._retention_pool.id))
+            assert live_segment["address"] == segment_address
+            assert live_address > segment_address
+            assert storage.mappings[segment_address].nbytes == segment_extent
+            del live, prefix
+        snapshot = storage._snapshot()
+        assert snapshot["retained_handles"] == 0
+        assert snapshot["mappings"][str(segment_address)] == segment_extent
+        with pytest.raises(ValueError, match="retain_transient_backing"):
+            with storage.transient(allow_pinned=True):
+                pass
+        pinned = []
+        try:
+            with pytest.raises(RuntimeError, match="pinned allocation"):
+                with storage.transient():
+                    pinned.append(torch.full((smaller_size,), 19, dtype=torch.uint8, device="cuda"))
+        finally:
+            pinned.clear()
+            gc.collect()
+    snapshot = storage._snapshot()
+    assert snapshot["retained_handles"] == 0
+    assert snapshot["retained_reference_bytes"] == 0
+    assert storage._retention_pool is None
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+                    reason="requires an explicitly assigned CUDA device")
+def test_retired_transient_pool_preserves_live_segment_extents(mailbox_storage):
+    import gc
+    import torch
+
+    storage = mailbox_storage
+    larger_size = 32 << 20
+    block_size = 8 << 20
+    smaller_size = block_size - 1
     with storage.transient(allow_pinned=True):
         temporary = torch.empty(larger_size, dtype=torch.uint8, device="cuda")
         segment_address = temporary.data_ptr()
@@ -528,7 +612,7 @@ def test_transient_retention_preserves_live_segment_extents(mailbox_storage):
                          if item["address"] <= live_address < item["address"] + item["total_size"]
                          and tuple(item["segment_pool_id"]) == pool_id)
         assert live_segment["address"] == segment_address
-        assert live_address > segment_address
+        assert segment_address <= prefix.data_ptr() < live_address < segment_address + segment_extent
         assert storage.mappings[segment_address].nbytes == segment_extent
         del prefix
     snapshot = storage._snapshot()
@@ -536,7 +620,7 @@ def test_transient_retention_preserves_live_segment_extents(mailbox_storage):
     assert snapshot["retained_reference_bytes"] == 0
     assert storage._retention_pool is None
     assert storage.mappings[segment_address].nbytes == segment_extent
-    assert segment_address <= live_address < segment_address + segment_extent
+    assert segment_address < live_address < segment_address + segment_extent
     block, = (block for block in live_segment["blocks"] if block["address"] == live_address)
     assert block["requested_size"] == live.nbytes < block["size"]
     padding = (live_address + live.nbytes, live_address + block["size"])
@@ -558,6 +642,47 @@ def test_transient_retention_preserves_live_segment_extents(mailbox_storage):
     gc.collect()
     torch.cuda.empty_cache()
     assert segment_address not in storage.mappings
+    assert storage.error is None
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+                    reason="requires an explicitly assigned CUDA device")
+def test_retired_loading_pool_retains_scale_scratch_and_fails_when_strict(mailbox_storage):
+    """Regression for NVIDIA/hyperflare-inference#832: shared scale_scratch + decoder buffers."""
+    import gc
+    import torch
+
+    storage = mailbox_storage
+    # Site 1 under strict transient(): surviving scale_scratch + decoder buffers must raise.
+    strict_survivors = None
+    with pytest.raises(RuntimeError, match="pinned allocation"):
+        with storage.transient():
+            s13 = torch.full((4, 64, 128), 7, dtype=torch.uint8, device="cuda")
+            s2 = torch.full((4, 64, 128), 9, dtype=torch.uint8, device="cuda")
+            active = torch.arange(384, dtype=torch.int32, device="cuda")
+            strict_survivors = (s13, s2, active)
+    del strict_survivors
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # Site 1 with allow_pinned=True: temporary staging releases while surviving scratch stays valid.
+    with storage.transient(allow_pinned=True):
+        staging = torch.empty((16 << 20,), dtype=torch.uint8, device="cuda")
+        staging.fill_(3)
+        s13 = torch.full((4, 512, 1024), 11, dtype=torch.uint8, device="cuda")
+        s2 = torch.full((4, 512, 1024), 23, dtype=torch.uint8, device="cuda")
+        active = torch.arange(384, dtype=torch.int32, device="cuda")
+        survivors = (s13, s2, active)
+        staging_address = staging.data_ptr()
+        del staging
+        torch.cuda.empty_cache()
+    assert staging_address not in storage.mappings
+    assert torch.all(survivors[0] == 11)
+    assert torch.all(survivors[1] == 23)
+    assert torch.equal(survivors[2], torch.arange(384, dtype=torch.int32, device="cuda"))
+    del survivors
+    gc.collect()
+    torch.cuda.empty_cache()
     assert storage.error is None
 
 

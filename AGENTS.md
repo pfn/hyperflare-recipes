@@ -6,11 +6,11 @@ fixtures, numerical references, qualification drivers, and model test suites for
 [Hyperflare](https://github.com/NVIDIA/hyperflare-inference) (Flare / Helios).
 Repository layout:
 
-- `hyperflare_recipes/recipes/`: 18 official model recipes across 16 packages
-  (`deepseek4`, `deepseek41`, `ergo`, `gemma4`, `glm53`, `inkling2` including
-  `inkling2_mini`, `inkling2_parallax`, `kimi3`, `kimi31`, `mimo_v2`,
-  `minimax_m3`, `muse_spark`, `nemotron_h`, `qwen38` including `qwen4_35b`,
-  `qwen38_dense`, `step5`).
+- `hyperflare_recipes/recipes/`: 21 official model recipes across 18 packages
+  (`deepseek4`, `deepseek41`, `ergo`, `ergo_parallax`, `gemma4`, `glm53`,
+  `inkling2` including `inkling2_mini`, `inkling2_parallax`, `kimi3`, `kimi31`,
+  `mimo_v2`, `minimax_m3`, `mistral5`, `muse_spark`, `nemotron_h`, `qwen38`
+  including `qwen4_35b`, `qwen38_dense` including `qwen35_dense` and `qwen35_08b`, `step5`).
 - `hyperflare_recipes/components/`: reusable b12x, Triton, and CUDA model blocks
   and collective wrappers (independent of any rigid model framework).
 - `hyperflare_recipes/parameters.py`, `hyperflare_recipes/cli.py`: shared
@@ -22,7 +22,8 @@ Repository layout:
   component benchmarks, and model/recipe test suites.
 - `NVIDIA/hyperflare-inference` owns the Helios Rust runtime (`helios/`), `flare`
   and `flare-cli` binaries, `flare_heliopause` (`heliopause/`), and recipe-free
-  core `ignition/` (including the 12 Helios-ABI modules in `ignition/components/`).
+  core `ignition/` (including the 15 Helios-ABI modules in `ignition/components/`,
+  such as `roce` and `async_transfer`).
 
 ## Required setup, commit review, and prose rules
 
@@ -108,7 +109,7 @@ documentation.
     graph preparation in `hyperflare_recipes/recipes/` and reusable b12x/Triton
     building blocks in `hyperflare_recipes/components/`. Core `ignition` in
     `NVIDIA/hyperflare-inference` stays recipe-free (`ignition/components/`
-    holds only the 12 Helios-ABI modules).
+    holds only the 15 Helios-ABI modules).
   - Never read environment variables as feature toggles, tuning overrides, or
     debug switches; configuration lives in `RecipeParameters`, `config.toml`, or
     CLI flags ([CLI design](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/cli-design.md)).
@@ -147,8 +148,9 @@ and [`flare` prompt renderers and checkpoint boundaries](https://github.com/NVID
 ## Build, export, and test
 
 Synchronize the environment from the repository root (`pyproject.toml` installs
-`ignition[prepare]`, `flare-heliopause`, FlashInfer, and PyTorch from `uv.lock`;
-see [docs/model-preparation.md](docs/model-preparation.md#environment-setup) for
+`ignition[prepare]`, `flare-heliopause`, FlashInfer `main`, and exact-pinned
+PyTorch/CUDA wheels; see
+[docs/model-preparation.md](docs/model-preparation.md#environment-setup) for
 local co-development against sibling checkouts of `hyperflare-inference` or
 `flashinfer`):
 

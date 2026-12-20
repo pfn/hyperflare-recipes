@@ -1617,8 +1617,8 @@ def test_dflash2_config_final_norm_tap_and_selector_softcap_validation():
         )
 
 
-def test_fused_selector_walk_guards_post_softcap_and_narrowed_valid_vocabulary(monkeypatch):
-    """Fused selector walk declines post_softcap and valid_vocabulary < succ_vocab while keeping full-vocab selectors eligible."""
+def test_fused_selector_walk_guards_post_softcap_and_invalid_valid_vocabulary(monkeypatch):
+    """Fused selector walk declines post_softcap and non-positive/boolean valid_vocabulary while accepting narrowed positive valid_vocabulary."""
     from hyperflare_recipes.components import draft_sampling
 
     succ_vocab, rank_dim = 64, 16
@@ -1636,10 +1636,11 @@ def test_fused_selector_walk_guards_post_softcap_and_narrowed_valid_vocabulary(m
     ) is False
     assert draft_sampling.can_prepare_fused_selector_walk(
         SimpleNamespace(top_k=16, weights=weights, post_softcap=None, valid_vocabulary=succ_vocab - 1), 2, 4, None
-    ) is False
-    assert draft_sampling.can_prepare_fused_selector_walk(
-        SimpleNamespace(top_k=16, weights=weights, post_softcap=None, valid_vocabulary=True), 2, 4, None
-    ) is False
+    ) is True
+    for bad_vocab in (0, -1, True):
+        assert draft_sampling.can_prepare_fused_selector_walk(
+            SimpleNamespace(top_k=16, weights=weights, post_softcap=None, valid_vocabulary=bad_vocab), 2, 4, None
+        ) is False
 
     requests = SimpleNamespace(generation=torch.zeros(4, dtype=torch.int64))
     batch, depth, support = 2, 4, 16
@@ -1671,4 +1672,390 @@ def test_fused_selector_walk_guards_post_softcap_and_narrowed_valid_vocabulary(m
     ) is False
     assert draft_sampling.can_fused_selector_draft_walk(
         *walk_args, post_softcap=None, valid_vocabulary=succ_vocab - 1
-    ) is False
+    ) is True
+    for bad_vocab in (0, -1, True):
+        assert draft_sampling.can_fused_selector_draft_walk(
+            *walk_args, post_softcap=None, valid_vocabulary=bad_vocab
+        ) is False
+
+
+
+def test_resolve_draft_snapshot_keeps_readable_local_directory(tmp_path, monkeypatch):
+    from hyperflare_recipes.components.dflash2_geometry import resolve_draft_snapshot
+
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "model.safetensors").write_bytes(b"weights")
+
+    def fail_download(*args, **kwargs):
+        raise AssertionError("snapshot_download must not run when draft files exist locally")
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", fail_download)
+    resolved = resolve_draft_snapshot(
+        tmp_path,
+        repository="org/draft",
+        revision="deadbeef",
+        rank=1,
+        hosts=("host0", "host1"),
+    )
+    assert resolved == tmp_path
+
+
+@pytest.mark.parametrize(
+    ("rank", "hosts"),
+    [
+        (0, ("host0", "host1")),
+        (1, None),
+        (1, ("host0", "host0")),
+        (1, ("host0", "host0", "host1", "host1")),
+    ],
+    ids=["rank0-multihost", "peer-singlehost", "peer-same-host-tuple", "peer-shares-rank0-host"],
+)
+def test_resolve_draft_snapshot_does_not_fetch_for_rank0_or_same_host(
+    tmp_path, monkeypatch, rank, hosts
+):
+    from hyperflare_recipes.components.dflash2_geometry import resolve_draft_snapshot
+
+    missing = tmp_path / "absent-on-rank0"
+
+    def fail_download(*args, **kwargs):
+        raise AssertionError("snapshot_download must not run on rank 0 or same-host peers")
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", fail_download)
+    resolved = resolve_draft_snapshot(
+        missing,
+        repository="org/draft",
+        revision="deadbeef",
+        rank=rank,
+        hosts=hosts,
+    )
+    assert resolved == missing
+
+
+def test_resolve_draft_snapshot_requires_rank_keyword(tmp_path):
+    from hyperflare_recipes.components.dflash2_geometry import resolve_draft_snapshot
+
+    with pytest.raises(TypeError):
+        resolve_draft_snapshot(tmp_path, repository="org/draft", revision="deadbeef")
+
+
+def test_resolve_draft_snapshot_fetches_pinned_revision_and_forwards_peer_cache_dir(
+    tmp_path, monkeypatch
+):
+    from hyperflare_recipes.components.dflash2_geometry import resolve_draft_snapshot
+
+    rank0_only = tmp_path / "mnt-usb-on-rank0"
+    peer_local = tmp_path / "peer-hf-cache"
+    peer_local.mkdir()
+    peer_hub_env = str(tmp_path / "peer-env-hub")
+    explicit_cache = tmp_path / "explicit-cache"
+    calls = []
+
+    def fake_download(repo, *, revision, cache_dir, allow_patterns):
+        calls.append((repo, revision, cache_dir, allow_patterns))
+        return str(peer_local)
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", fake_download)
+    monkeypatch.setenv("HF_HUB_CACHE", peer_hub_env)
+
+    resolved_env = resolve_draft_snapshot(
+        rank0_only,
+        repository="incoai/Qwen3.8-Flash-Next-DFlash2",
+        revision="a22a1744e85c17364dcc54a6a420af7135d4c7f6",
+        rank=1,
+        hosts=("boot-0", "boot-1"),
+    )
+    resolved_explicit = resolve_draft_snapshot(
+        rank0_only,
+        repository="incoai/Qwen3.8-Flash-Next-DFlash2",
+        revision="a22a1744e85c17364dcc54a6a420af7135d4c7f6",
+        rank=2,
+        hosts=("boot-0", "boot-0", "boot-1", "boot-1"),
+        cache_dir=explicit_cache,
+    )
+    assert resolved_env == peer_local
+    assert resolved_explicit == peer_local
+    assert calls == [
+        (
+            "incoai/Qwen3.8-Flash-Next-DFlash2",
+            "a22a1744e85c17364dcc54a6a420af7135d4c7f6",
+            peer_hub_env,
+            ("config.json", "model.safetensors"),
+        ),
+        (
+            "incoai/Qwen3.8-Flash-Next-DFlash2",
+            "a22a1744e85c17364dcc54a6a420af7135d4c7f6",
+            explicit_cache,
+            ("config.json", "model.safetensors"),
+        ),
+    ]
+
+
+def test_resolve_draft_snapshot_fetches_when_peer_directory_missing_weights(tmp_path, monkeypatch):
+    from hyperflare_recipes.components.dflash2_geometry import resolve_draft_snapshot
+
+    partial = tmp_path / "partial"
+    partial.mkdir()
+    (partial / "config.json").write_text("{}")
+    peer_local = tmp_path / "complete"
+    peer_local.mkdir()
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", lambda *a, **kw: str(peer_local))
+    resolved = resolve_draft_snapshot(
+        partial,
+        repository="org/draft",
+        revision="abc123",
+        rank=2,
+        hosts=("boot-0", "boot-1", "boot-2"),
+    )
+    assert resolved == peer_local
+
+
+def test_resolve_draft_snapshot_accepts_sharded_index_when_allowed(tmp_path, monkeypatch):
+    import json
+    from hyperflare_recipes.components.draft_snapshot import (
+        has_draft_checkpoint_files,
+        resolve_draft_snapshot,
+    )
+
+    sharded = tmp_path / "sharded_draft"
+    sharded.mkdir()
+    (sharded / "config.json").write_text("{}")
+    (sharded / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"w": "model-00001-of-00002.safetensors"}})
+    )
+    # Missing referenced shard file must be rejected even with allow_sharded=True.
+    assert not has_draft_checkpoint_files(sharded, allow_sharded=True)
+
+    # Corrupt index JSON or empty weight_map must also be rejected.
+    corrupt = tmp_path / "corrupt_draft"
+    corrupt.mkdir()
+    (corrupt / "config.json").write_text("{}")
+    (corrupt / "model.safetensors.index.json").write_text("{not-json")
+    assert not has_draft_checkpoint_files(corrupt, allow_sharded=True)
+
+    empty_map = tmp_path / "empty_map_draft"
+    empty_map.mkdir()
+    (empty_map / "config.json").write_text("{}")
+    (empty_map / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {}}))
+    assert not has_draft_checkpoint_files(empty_map, allow_sharded=True)
+
+    # Adding the referenced shard completes the sharded checkpoint.
+    (sharded / "model-00001-of-00002.safetensors").write_text("")
+    assert has_draft_checkpoint_files(sharded, allow_sharded=True)
+    assert not has_draft_checkpoint_files(sharded, allow_sharded=False)
+
+    calls = []
+    downloaded = tmp_path / "downloaded_draft"
+    downloaded.mkdir()
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download",
+        lambda repo, **kw: calls.append((repo, kw)) or str(downloaded),
+    )
+
+    assert (
+        resolve_draft_snapshot(
+            sharded,
+            repository="org/draft",
+            revision="rev1",
+            rank=1,
+            hosts=("spark-0", "spark-1"),
+            allow_sharded=True,
+        )
+        == sharded
+    )
+    assert calls == []
+
+    # Default allow_sharded=False still requires model.safetensors and falls back to download.
+    assert (
+        resolve_draft_snapshot(
+            sharded,
+            repository="org/draft",
+            revision="rev1",
+            rank=1,
+            hosts=("spark-0", "spark-1"),
+        )
+        == downloaded
+    )
+    assert len(calls) == 1
+
+
+def test_resolve_draft_snapshot_embedded_vs_hub_peer_guards(tmp_path, monkeypatch):
+    import json
+    from hyperflare_recipes.components.draft_snapshot import (
+        SHARDED_DRAFT_ALLOW_PATTERNS,
+        resolve_draft_snapshot,
+    )
+
+    rank0_only = tmp_path / "rank0_only" / "draft"
+    peer_subdir = tmp_path / "peer_model" / "dfly2"
+    peer_subdir.mkdir(parents=True)
+    (peer_subdir / "config.json").write_text("{}")
+    (peer_subdir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"w": "model-00001-of-00001.safetensors"}})
+    )
+    (peer_subdir / "model-00001-of-00001.safetensors").write_text("")
+
+    calls = []
+    peer_downloaded = tmp_path / "peer_hub_draft"
+    peer_downloaded.mkdir()
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download",
+        lambda repo, **kw: calls.append((repo, kw)) or str(peer_downloaded),
+    )
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "peer_cache"))
+
+    # When rank 0 used an embedded local_subdir (expect_local_subdir=True), peer resolves
+    # its own local_subdir without downloading.
+    resolved_local = resolve_draft_snapshot(
+        rank0_only,
+        repository="org/dfly2",
+        revision="rev2",
+        rank=1,
+        hosts=("spark-0", "spark-1"),
+        allow_patterns=SHARDED_DRAFT_ALLOW_PATTERNS,
+        allow_sharded=True,
+        local_subdir=peer_subdir,
+        expect_local_subdir=True,
+    )
+    assert resolved_local == peer_subdir
+    assert calls == []
+
+    # When expect_local_subdir=True but peer lacks a valid local_subdir, fail fast instead of
+    # silently downloading a potentially different Hub checkpoint.
+    missing_subdir = tmp_path / "peer_model" / "missing_dfly2"
+    with pytest.raises(FileNotFoundError, match="embedded draft checkpoint"):
+        resolve_draft_snapshot(
+            rank0_only,
+            repository="org/dfly2",
+            revision="rev2",
+            rank=1,
+            hosts=("spark-0", "spark-1"),
+            allow_patterns=SHARDED_DRAFT_ALLOW_PATTERNS,
+            allow_sharded=True,
+            local_subdir=missing_subdir,
+            expect_local_subdir=True,
+        )
+    assert calls == []
+
+    # When rank 0 resolved the pinned Hub revision (expect_local_subdir=False), peer MUST NOT
+    # let a stale local_subdir shadow Hub; it downloads the pinned (repository, revision).
+    resolved_remote = resolve_draft_snapshot(
+        rank0_only,
+        repository="org/dfly2",
+        revision="rev2",
+        rank=1,
+        hosts=("spark-0", "spark-1"),
+        allow_patterns=SHARDED_DRAFT_ALLOW_PATTERNS,
+        allow_sharded=True,
+        local_subdir=peer_subdir,
+        expect_local_subdir=False,
+    )
+    assert resolved_remote == peer_downloaded
+    assert calls == [
+        (
+            "org/dfly2",
+            {
+                "revision": "rev2",
+                "cache_dir": str(tmp_path / "peer_cache"),
+                "allow_patterns": SHARDED_DRAFT_ALLOW_PATTERNS,
+            },
+        )
+    ]
+
+
+def test_dflash2_geometry_import_stays_lightweight():
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; "
+        "import hyperflare_recipes.components.dflash2_geometry as g; "
+        "assert hasattr(g, 'resolve_draft_snapshot'); "
+        "assert 'hyperflare_recipes.components.weights' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_resolve_draft_snapshot_repo_subdir(tmp_path, monkeypatch):
+    from hyperflare_recipes.components.draft_snapshot import (
+        SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+        prefix_draft_allow_patterns,
+        resolve_draft_snapshot,
+    )
+
+    assert prefix_draft_allow_patterns(SINGLE_FILE_DRAFT_ALLOW_PATTERNS, None) == SINGLE_FILE_DRAFT_ALLOW_PATTERNS
+    assert prefix_draft_allow_patterns(SINGLE_FILE_DRAFT_ALLOW_PATTERNS, "") == SINGLE_FILE_DRAFT_ALLOW_PATTERNS
+    assert prefix_draft_allow_patterns(SINGLE_FILE_DRAFT_ALLOW_PATTERNS, "sub") == (
+        "sub/config.json",
+        "sub/model.safetensors",
+    )
+    assert prefix_draft_allow_patterns(("sub/config.json", "model.safetensors"), "/sub/") == (
+        "sub/config.json",
+        "sub/model.safetensors",
+    )
+
+    peer_cache = str(tmp_path / "peer_cache")
+    monkeypatch.setenv("HF_HUB_CACHE", peer_cache)
+
+    rank0_subdir = tmp_path / "rank0_only" / "sub"
+    peer_repo_root = tmp_path / "peer_hub_root"
+    (peer_repo_root / "sub").mkdir(parents=True)
+
+    calls = []
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download",
+        lambda repo, **kw: calls.append((repo, kw)) or str(peer_repo_root),
+    )
+
+    # Passing repo_subdir automatically prefixes default allow_patterns and joins the subdirectory.
+    resolved_peer = resolve_draft_snapshot(
+        rank0_subdir,
+        repository="org/draft",
+        revision="rev1",
+        rank=1,
+        hosts=("spark-0", "spark-1"),
+        repo_subdir="sub",
+    )
+    assert resolved_peer == peer_repo_root / "sub"
+    assert calls == [
+        (
+            "org/draft",
+            {
+                "revision": "rev1",
+                "cache_dir": peer_cache,
+                "allow_patterns": ("sub/config.json", "sub/model.safetensors"),
+            },
+        )
+    ]
+
+    # Pre-prefixed allow_patterns are not double-prefixed.
+    resolved_prefixed = resolve_draft_snapshot(
+        rank0_subdir,
+        repository="org/draft",
+        revision="rev1",
+        rank=1,
+        hosts=("spark-0", "spark-1"),
+        allow_patterns=("sub/config.json", "sub/model.safetensors"),
+        repo_subdir="/sub/",
+    )
+    assert resolved_prefixed == peer_repo_root / "sub"
+    assert len(calls) == 2
+    assert calls[1][1]["allow_patterns"] == ("sub/config.json", "sub/model.safetensors")
+
+    # Rank 0 and shared mounts already point at the subdirectory and must not append repo_subdir twice.
+    shared_subdir = tmp_path / "shared_mount" / "sub"
+    shared_subdir.mkdir(parents=True)
+    (shared_subdir / "config.json").write_text("{}")
+    (shared_subdir / "model.safetensors").write_text("")
+    assert (
+        resolve_draft_snapshot(
+            shared_subdir,
+            repository="org/draft",
+            revision="rev1",
+            rank=1,
+            hosts=("spark-0", "spark-1"),
+            repo_subdir="sub",
+        )
+        == shared_subdir
+    )
+    assert len(calls) == 2

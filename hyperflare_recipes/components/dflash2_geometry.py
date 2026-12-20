@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 
+from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot as resolve_draft_snapshot
+
 
 def _matches(actual, expected) -> bool:
     if type(expected) in (int, bool):
@@ -215,3 +217,4 @@ def draft_context_specs(config, shard):
     for layer in range(config.layers):
         for name, width in (("key", geometry.key_dim), ("value", geometry.value_dim)):
             yield f"draft{layer}.{name}", (geometry.window, heads, width), torch.float8_e4m3fn
+

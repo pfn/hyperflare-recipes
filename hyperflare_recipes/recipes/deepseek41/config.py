@@ -8,6 +8,8 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
+from hyperflare_recipes.parameters import mxfp8_packed_bytes
+
 
 @dataclass(frozen=True)
 class CacheSource:
@@ -86,13 +88,6 @@ def row_shard_attention_encoder_layers(config):
     return tuple(range(stop))
 
 
-def _mxfp8_packed_bytes(rows: int, cols: int) -> int:
-    if rows <= 0 or cols <= 0 or rows % 128 != 0 or cols % 128 != 0:
-        raise ValueError("replicated MXFP8 attention projections require positive 128-aligned dimensions")
-    values = rows * cols
-    return values + 2 * (values // 32)
-
-
 def replicated_attention_layer_bytes(text=TEXT_GEOMETRY) -> int:
     """Per-rank device bytes for one layer's replicated MXFP8 projections and FP32 sinks.
 
@@ -103,15 +98,34 @@ def replicated_attention_layer_bytes(text=TEXT_GEOMETRY) -> int:
     heads_dim = text["num_attention_heads"] * text["head_dim"]
     groups_rank = text["o_groups"] * text["o_lora_rank"]
     group_width = heads_dim // text["o_groups"]
-    q_b_bytes = _mxfp8_packed_bytes(heads_dim, text["q_lora_rank"])
-    wo_a_bytes = _mxfp8_packed_bytes(groups_rank, group_width)
-    wo_b_bytes = _mxfp8_packed_bytes(text["hidden_size"], groups_rank)
+    q_b_bytes = mxfp8_packed_bytes(heads_dim, text["q_lora_rank"])
+    wo_a_bytes = mxfp8_packed_bytes(groups_rank, group_width)
+    wo_b_bytes = mxfp8_packed_bytes(text["hidden_size"], groups_rank)
     sink_bytes = text["num_attention_heads"] * 4
     return q_b_bytes + wo_a_bytes + wo_b_bytes + sink_bytes
 
 
-def replicated_attention_bytes(world_size, *, prompt_logprobs=False, mtp_only=False, config=None) -> int:
-    """Per-rank device weight bytes replicated beside decode partitions for row-sharded attention."""
+def replicated_wob_layer_bytes(text=TEXT_GEOMETRY) -> int:
+    """Per-rank device bytes for one layer's replicated MXFP8 ``wo_b`` projection."""
+    groups_rank = text["o_groups"] * text["o_lora_rank"]
+    return mxfp8_packed_bytes(text["hidden_size"], groups_rank)
+
+
+def replicated_attention_bytes(
+    world_size,
+    *,
+    prompt_logprobs=False,
+    mtp_only=False,
+    config=None,
+    zero_rep_attention: bool = False,
+    rep_wob: bool = False,
+) -> int:
+    """Per-rank device weight bytes replicated beside decode partitions for row-sharded attention.
+
+    When ``zero_rep_attention=True`` (TP=3 default via :class:`DeepSeek41TP3Policy`),
+    encoder attention projections are gathered on demand from decode partitions via PCIe DMA
+    (0 replicated projection bytes unless ``rep_wob=True`` replicates ``wo_b`` only).
+    """
     del prompt_logprobs, mtp_only
     if world_size < 2:
         return 0
@@ -120,11 +134,22 @@ def replicated_attention_bytes(world_size, *, prompt_logprobs=False, mtp_only=Fa
     layers = row_shard_attention_encoder_layers(config)
     if not layers:
         return 0
+    if zero_rep_attention:
+        if rep_wob:
+            return len(layers) * replicated_wob_layer_bytes(config.text)
+        return 0
     return len(layers) * replicated_attention_layer_bytes(config.text)
 
 
 DFLY2_REPOSITORY = "AngelSlim/DS-V4.1-Flash-DFly2-B6"
 DFLY2_REVISION = "d08e55a6897b1974307ea9771038838de5986e66"
+DFLY2_DRAFT_DIRECTORY = "dfly2"
+DFLY2_ALLOW_PATTERNS = (
+    "config.json",
+    "model.safetensors",
+    "model.safetensors.index.json",
+    "model-*.safetensors",
+)
 
 
 @dataclass(frozen=True)
@@ -207,13 +232,21 @@ class ModelConfig:
             if text.get(name) != value:
                 raise ValueError(f"DeepSeek V4.1 Flash {name} requires {value}, got {text.get(name)}")
         method = quant.get("quant_method")
-        if method == "mxfp4_csf" and (type(quant.get("format_version")) is not int
-                or quant["format_version"] != 1 or quant.get("weight_scale_encoding") != "csf"):
-            raise ValueError("DeepSeek V4.1 MXFP4-CSF requires format version 1 and CSF scale encoding")
-        if (method not in ("fp8", "mxfp4_csf") or quant.get("weight_block_size") != [32, 32]
-                or quant.get("scale_fmt") != "ue8m0" or quant.get("expert_dtype") != "fp4"
-                or quant.get("activation_scheme") != "dynamic"):
-            raise ValueError("DeepSeek V4.1 requires block-32 FP8 weights and native or lossless-CSF MXFP4 experts")
+        if method == "exl3":
+            from .exl3 import validate_exl3_quantization
+
+            validate_exl3_quantization(quant)
+        else:
+            if method == "mxfp4_csf" and (type(quant.get("format_version")) is not int
+                    or quant["format_version"] != 1 or quant.get("weight_scale_encoding") != "csf"):
+                raise ValueError("DeepSeek V4.1 MXFP4-CSF requires format version 1 and CSF scale encoding")
+            if (method not in ("fp8", "mxfp4_csf") or quant.get("weight_block_size") != [32, 32]
+                    or quant.get("scale_fmt") != "ue8m0" or quant.get("expert_dtype") != "fp4"
+                    or quant.get("activation_scheme") != "dynamic"):
+                raise ValueError(
+                    "DeepSeek V4.1 requires block-32 FP8 weights with native or lossless-CSF MXFP4 experts, "
+                    "or EXL3 MUL1 weights"
+                )
         vision = config.get("vision_config")
         if vision is not None:
             for key, expected in {"num_hidden_layers": 32, "hidden_size": 1024,
@@ -247,6 +280,10 @@ class ModelConfig:
                for i in text["index_source_layer_ids"] if i > candidate):
             raise ValueError("candidate consumers must use the candidate source's KV history")
         return result
+
+    @property
+    def is_exl3(self) -> bool:
+        return self.quantization.get("quant_method") == "exl3"
 
     @property
     def layers(self):

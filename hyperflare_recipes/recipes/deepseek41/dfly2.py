@@ -33,7 +33,14 @@ from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
 
-from .attention import AttentionIndices, PreparedBF16GroupedOutputProjection, Rotary, normalize
+from .attention import (
+    AttentionIndices,
+    PreparedBF16GroupedOutputProjection,
+    Rotary,
+    collapse_rmsnorm,
+    normalize,
+    resolve_split_swa_h24,
+)
 from .decoder import PreparedLayer
 
 
@@ -479,15 +486,39 @@ class PreparedDFly2Draft:
             record_numeric_tensor(t)
         mf_in_tpl = torch.zeros((batch, 2 * self.hidden_size), dtype=torch.bfloat16, device=device)
         mf_out_tpl = torch.zeros((batch, self.hidden_size), dtype=torch.bfloat16, device=device)
+        if device.type == "cuda":
+            enorm_in = torch.zeros((batch, self.hidden_size), dtype=torch.bfloat16, device=device)
+            enorm_out = torch.zeros((batch, self.hidden_size), dtype=torch.bfloat16, device=device)
+            hnorm_in = torch.zeros((batch, self.hidden_size), dtype=torch.bfloat16, device=device)
+            hnorm_out = torch.zeros((batch, self.hidden_size), dtype=torch.bfloat16, device=device)
+            self.mtp_enorm = PreparedRMSNorm(
+                enorm_in, self.mtp_enorm_w, enorm_out, eps=self.eps,
+                session=session, name=name + ".mtp_enorm",
+            ).functional()
+            self.mtp_hnorm = PreparedRMSNorm(
+                hnorm_in, self.mtp_hnorm_w, hnorm_out, eps=self.eps,
+                session=session, name=name + ".mtp_hnorm",
+            ).functional()
+        else:
+            self.mtp_enorm = self.mtp_hnorm = None
         self.mtp_eh_proj = prepare_projection(
             mf_in_tpl, mf["eh_proj"], mf_out_tpl,
             session=session, name=name + ".mtp_fusion", workspace=workspace,
         ).functional(session=session)
 
         rotary = Rotary(weights.config, device)
+        self.split_swa_h24 = resolve_split_swa_h24(
+            scratch=scratch,
+            tokens=tokens,
+            mode="draft",
+            max_query_tokens=metadata.max_query_tokens,
+            mla_compute_mode=mla_compute_mode,
+            device=device,
+        )
         page_size = 128 + metadata.max_query_tokens
         self.window_metadata = AttentionIndices(
             metadata, mode="draft", tokens=tokens, page_size=page_size, width=page_size,
+            **({"compact_slots": True} if self.split_swa_h24 else {}),
         )
         self.layers = tuple(
             PreparedLayer(
@@ -542,10 +573,16 @@ class PreparedDFly2Draft:
         slot0 = embedding[slot0_pos]
         last_hidden = torch.empty((b, self.hidden_size), dtype=torch.bfloat16, device=dev)
         gather_rows(self.pool.last_hidden, metadata.state_rows, last_hidden)
-        en = torch.empty_like(slot0)
-        hn = torch.empty_like(last_hidden)
-        normalize(slot0, self.mtp_enorm_w, en, self.eps)
-        normalize(last_hidden, self.mtp_hnorm_w, hn, self.eps)
+        mtp_enorm = getattr(self, "mtp_enorm", None)
+        mtp_hnorm = getattr(self, "mtp_hnorm", None)
+        if mtp_enorm is not None and mtp_hnorm is not None:
+            en = mtp_enorm(slot0)
+            hn = mtp_hnorm(last_hidden)
+        else:
+            en = torch.empty_like(slot0)
+            hn = torch.empty_like(last_hidden)
+            normalize(slot0, self.mtp_enorm_w, en, self.eps)
+            normalize(last_hidden, self.mtp_hnorm_w, hn, self.eps)
         fused = self.mtp_eh_proj(torch.cat((en, hn), dim=-1))
         delta_slot0 = self.mtp_gate.to(fused.dtype) * fused
         is_slot0 = (
@@ -582,9 +619,7 @@ class PreparedDFly2Draft:
 
         residual, = incoming
         samples = metadata.sample_indices
-        collapsed = (residual[samples].float() * pre_mix[samples, :, None]).sum(1).bfloat16()
-        h_backbone = torch.empty_like(collapsed)
-        normalize(collapsed, self.final_norm_w, h_backbone, self.eps)
+        h_backbone = collapse_rmsnorm(residual, pre_mix, self.final_norm_w, self.eps, indices=samples)
 
         # Precompute batched h_norm + h_proj for all 6 slots once before the sequential correction loop
         h_proj_all = self.corr_h_proj(self.corr_h_norm(h_backbone)).view(b, block, -1)

@@ -53,7 +53,7 @@ def test_qwen_state_rows_and_pages_match_the_prepared_layouts(world_size):
 
     recipe = QWEN.recipe
     assert recipe.speculation == SpeculationParameters(
-        draft_tokens=5, max_draft_tokens=7, token_capacity=128, packed_verification=True,
+        draft_tokens=5, max_draft_tokens=7, token_capacity=128, packed_verification=True, graph_budget=64,
         method="mtp", supported_methods=("mtp", "dflash2"),
     ) and recipe.max_draft_tokens == 7
     assert recipe.speculation.adaptive
@@ -77,6 +77,7 @@ def test_qwen_state_rows_and_pages_match_the_prepared_layouts(world_size):
 
 @pytest.mark.parametrize("alias,world_size", [("qwen3.8-27b", 1), ("kimi-k3", 16),
     ("mimo-v2.6-pro-mopd", 2), ("mimo-v2.6-pro-mopd", 4), ("mimo-v2.6-pro-mopd", 8),
+    ("mimo-v2.6-flash-mopd", 2), ("mimo-v2.6-flash-mopd", 4),
     ("mimo-v2.6-flash-rl", 2), ("mimo-v2.6-flash-rl", 4), ("nemotron-bolt-24gb", 1)])
 @pytest.mark.parametrize("drafting", [False, True])
 def test_fp8_cache_views_and_planned_bytes(alias, world_size, drafting):
@@ -162,12 +163,19 @@ def test_glm_state_rows_and_pages_match_the_continuation_pool(world_size):
 def test_weights_exclude_the_draft_model_unless_drafts_are_learned(model):
     recipe, checkpoint = model.recipe, model.checkpoint
     world = recipe.tensor_parallel[0]
+    from hyperflare_recipes.recipes.qwen38.geometry import QWEN38_GEOMETRY
+
     learned = recipe.weights_bytes(checkpoint, world, recipe.parameters)
     loaded = checkpoint.device_bytes + checkpoint.expansion_bytes
-    assert learned == -(-loaded // world) and 0 < checkpoint.draft_bytes < checkpoint.device_bytes
+    router_pad = (
+        QWEN38_GEOMETRY.num_hidden_layers * 15 * QWEN38_GEOMETRY.hidden_size * 2
+        if model is QWEN and QWEN38_GEOMETRY.num_experts % 16 == 0
+        else 0
+    )
+    assert learned == -(-loaded // world) + router_pad and 0 < checkpoint.draft_bytes < checkpoint.device_bytes
     for speculation in (None,):
         assert recipe.weights_bytes(checkpoint, world, replace(recipe.parameters, speculation=speculation)) == -(
-            -(loaded - checkpoint.draft_bytes) // world)
+            -(loaded - checkpoint.draft_bytes) // world) + router_pad
     # Both recipes commit verified tokens into one live recurrent row.
     assert recipe.live_rows(4, recipe.speculation) == 1 + 4
     assert recipe.live_rows(4, None) == 1 + 4
@@ -209,6 +217,21 @@ def fitted(model, gpus, *, concurrency=4, reserve_bytes=0, prefill_chunk=None,
             updates["expert_scale_compression"] = ExpertScaleCompressionParameters(encoding=encoding)
     params = replace(model.recipe.parameters, **updates)
     return planning.fit(model.recipe, model.checkpoint, devices, parameters=params, reserve_bytes=reserve_bytes)
+
+
+@pytest.mark.parametrize("alias", ["glm-5.3-flash", "glm-5.3-flash-nvfp4"])
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_glm_plans_one_full_token_embedding_per_rank(alias, world_size):
+    model = resolve(alias)
+    plan = fitted(model, world_size)
+    # The checkpoint stores one BF16 embedding, shared by target and draft on each rank.
+    embedding = 154_880 * 4096 * 2
+    loaded = model.checkpoint.device_bytes + model.checkpoint.expansion_bytes
+    assert world_size * plan.weights_bytes == loaded + (world_size - 1) * embedding
+
+
+def test_glm_tp2_rejects_a_budget_that_only_fits_sharded_embeddings():
+    assert not fitted(GLM, 2, reserve_bytes=4 << 30).fits
 
 
 @pytest.mark.parametrize("compile_forwards", [False, True])
@@ -424,12 +447,13 @@ def test_recipes_declare_whether_they_overlap_branches():
         alias: getattr(resolve(alias).recipe.parameters, "stream_overlap", None) is not None
         for alias in (
             "qwen3.8-flash", "glm-5.3-flash", "deepseek-v4-flash", "deepseek-v4.1-flash", "mimo-v2.6-pro-mopd",
-            "mimo-v2.6-flash-rl",
+            "mimo-v2.6-flash-mopd", "mimo-v2.6-flash-rl",
         )
     }
     # MiMo composes every branch on the main stream; the others overlap shared experts or projection chains.
     assert overlapping == {"qwen3.8-flash": True, "glm-5.3-flash": True, "deepseek-v4-flash": True,
-                           "deepseek-v4.1-flash": True, "mimo-v2.6-pro-mopd": False, "mimo-v2.6-flash-rl": False}
+                           "deepseek-v4.1-flash": True, "mimo-v2.6-pro-mopd": False,
+                           "mimo-v2.6-flash-mopd": False, "mimo-v2.6-flash-rl": False}
 
 
 @pytest.mark.parametrize("alias", ["qwen3.8-flash", "glm-5.3-flash", "deepseek-v4-flash", "deepseek-v4.1-flash"])
@@ -520,6 +544,7 @@ def test_deepseek41_recipe_defaults_and_adapter_preserve_packed_gpu_planning(mon
 @pytest.mark.parametrize("alias,options", [
     ("deepseek-v4-flash", {}),
     ("mimo-v2.6-pro-mopd", {}),
+    ("mimo-v2.6-flash-mopd", {}),
     ("mimo-v2.6-flash-rl", {}),
     ("kimi-k3", {"draft_checkpoint": Path("dspark")}),
     ("nemotron-bolt-24gb", {"draft_checkpoint": Path("lilicorr")}),

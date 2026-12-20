@@ -13,17 +13,25 @@ import json
 from pathlib import Path
 
 from hyperflare_recipes.components.image_specs import INKLING2_IMAGE_SPEC
-from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
+from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.preparation.frontend import PromptEncoder, prepare_frontend
-from ignition.declaration import SamplingDefaults
+from ignition.declaration import SamplingDefaults, SamplingRange
 
 # The model card at the pinned revision recommends no sampling settings. Vals.ai
 # evaluated Inkling 2 Small with "Thinking Machines' recommended settings:
 # temperature 1, top_p 1 and reasoning effort 0.99"
 # (https://www.vals.ai/models/thinkingmachines_inkling-2-small). Other filters are
 # disabled and penalties neutral.
-SAMPLING_DEFAULTS = SamplingDefaults(temperature=1., top_p=1., top_k=-1)
+#
+# DSpark's vocabulary-parallel target computes an unfiltered full softmax and marks
+# a round invalid when a request applies a positive top-k below the vocabulary
+# size, a top-p other than 1, or a nonzero min-p (components/vocabulary_sampling.py).
+# Fixed ranges declare that policy for the three filters Helios clamps per request.
+SAMPLING_DEFAULTS = SamplingDefaults(
+    temperature=1., top_p=1., top_k=-1,
+    ranges={"top_p": SamplingRange(1., 1.), "top_k": SamplingRange(-1, -1),
+            "min_p": SamplingRange(0., 0.)})
 
 END_OF_TURN = "<|content_model_end_sampling|>"
 IMAGE_TOKEN = "<|unused_200054|>"
@@ -40,6 +48,8 @@ CONTROL_TOKENS = (
 
 def frontend(vision=True):
     """TMLv0 output frames; with ``vision``, padded-grid image preparation with a class-token layout."""
+    from ignition.preparation import contract as c
+
     result = c.frontend(tools=p.TML_JSON, assistant_marker="<|message_model|>",
         message_end_markers=["<|end_message|>", END_OF_TURN], prefix_boundary=c.prefix_boundary(["system"]),
         rejected_tokens=() if vision else (IMAGE_TOKEN_ID,),
@@ -50,7 +60,11 @@ def frontend(vision=True):
     return result
 
 
-FRONTEND = frontend()
+def __getattr__(name):
+    # Contract construction imports torch. Recipe discovery only needs the sampling defaults.
+    if name == "FRONTEND":
+        return globals().setdefault(name, frontend())
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def prepare(snapshot, vision=True):
@@ -80,4 +94,4 @@ def prepare(snapshot, vision=True):
 
 
 def runtime_assets(snapshot):
-    return {"tokenizer": {"path": str(Path(snapshot) / "tokenizer.json")}}
+    return {"tokenizer": verified_file_asset(Path(snapshot) / "tokenizer.json")}

@@ -4,15 +4,20 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   merge_group:
   workflow_dispatch:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  UV_VERSION: "0.12.7"
 
 defaults:
   run:
@@ -31,19 +36,50 @@ jobs:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
         with:
-          version: "0.11.28"
+          version: ${{ env.UV_VERSION }}
           enable-cache: false
-      - name: Verify uv.lock matches pyproject.toml
-        run: uv lock --check --offline
       - name: Check Python syntax across tracked files
         run: git ls-files -z "*.py" | xargs -0 -r python3 -m py_compile
-      - name: Check fatal lint rules on hyperflare_recipes and tools
-        run: uvx ruff@0.15.8 check --select E9,F63,F7,F82 hyperflare_recipes tools
+      - name: Check fatal lint rules on hyperflare_recipes, dev_env, and tools
+        run: uvx ruff@0.15.8 check --select E9,F63,F7,F82 hyperflare_recipes scripts/dev_env.py tools
+
+  resolve-depends-on:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Resolve Depends-On PR references
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          printf '%s' "$PR_BODY" > "${RUNNER_TEMP}/pr-body.txt"
+          python3 tools/depends_on.py resolve \
+            --body-file "${RUNNER_TEMP}/pr-body.txt" \
+            --output "${RUNNER_TEMP}/depends-on-plan.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+        with:
+          name: depends-on-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/depends-on-plan.json
+          if-no-files-found: ignore
+          retention-days: 1
 
   pytest:
+    needs: [resolve-depends-on]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
+      - name: Fail if Depends-On resolution failed
+        if: ${{ needs.resolve-depends-on.result != 'success' }}
+        env:
+          RESOLVE_RESULT: ${{ needs.resolve-depends-on.result }}
+        run: |
+          echo "::error::resolve-depends-on did not succeed (result=${RESOLVE_RESULT}); failing pytest closed instead of skipping."
+          exit 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
@@ -52,18 +88,28 @@ jobs:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
         with:
-          version: "0.11.28"
+          version: ${{ env.UV_VERSION }}
           enable-cache: true
-          cache-dependency-glob: "uv.lock"
+          cache-dependency-glob: "pyproject.toml"
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build nasm protobuf-compiler libssl-dev liburing-dev
-      - name: Sync locked test environment
+      - name: Sync test environment
         env:
           BUILD_NVEP: "0"
           FLASHINFER_BUILD_NO_PIP: "1"
-        run: uv sync --locked --extra test
+        run: uv sync --extra test
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: depends-on-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/depends-on
+      - name: Apply Depends-On overrides (if any)
+        run: |
+          python3 tools/depends_on.py apply \
+            --plan "${RUNNER_TEMP}/depends-on/depends-on-plan.json" \
+            --python .venv/bin/python \
+            --workdir "${RUNNER_TEMP}/depends-on-src"
       - name: Verify ignition CLI entrypoint exposes official recipes
         env:
           CUDA_VISIBLE_DEVICES: ""
@@ -105,40 +151,56 @@ jobs:
           export XDG_CONFIG_HOME="$test_home/config"
           export HF_HOME="$test_home/hf"
           export TIKTOKEN_CACHE_DIR="$test_home/tiktoken"
-          # Known CPU-only failures excluded by node ID so every other test in all 13 CLI modules runs:
-          # - test_help.py, test_models.py: inkling2_parallax/recipe.py imports torch via .pool
-          # - test_mtp_only.py, test_planning.py: deepseek41 TP=2 offload filter, inkling2_parallax
-          #   ParallaxPreparationConfig/speculative_widths, ergo defaults, and SM87/SM110 allowlist
-          # - test_serve.py: intermediate batch buckets (6, 12, 24) and port 8000 bind without free_port()
-          # - test_speculative_graph_budget.py: intermediate batch buckets (6, 12, 24)
+          # Recipe alias resolution still imports torch through Inkling 2's frontend contract.
+          # Keep the two import-isolation checks deselected until declaration imports are lazy.
           .venv/bin/python -m pytest tests/cli \
             --deselect=tests/cli/test_help.py::test_help_for_all_aliases_and_repositories_needs_no_model_dependencies \
             --deselect=tests/cli/test_models.py::test_declarations_import_without_model_dependencies \
-            --deselect="tests/cli/test_mtp_only.py::test_recipe_adapters_preserve_mtp_only_and_validate_direct_configs[False-deepseek41]" \
-            --deselect="tests/cli/test_mtp_only.py::test_recipe_adapters_preserve_mtp_only_and_validate_direct_configs[True-deepseek41]" \
-            --deselect="tests/cli/test_mtp_only.py::test_recipe_adapters_preserve_mtp_only_and_validate_direct_configs[False-inkling2_parallax]" \
-            --deselect="tests/cli/test_mtp_only.py::test_recipe_adapters_preserve_mtp_only_and_validate_direct_configs[True-inkling2_parallax]" \
-            --deselect=tests/cli/test_planning.py::test_cli_plan_resolves_recipe_configuration_and_flag_defaults \
-            --deselect=tests/cli/test_planning.py::test_explicit_gpus_set_the_tensor_parallel_size \
-            --deselect="tests/cli/test_planning.py::test_every_recipe_inherits_base_config_and_forwards_shared_plan_fields[deepseek41]" \
-            --deselect="tests/cli/test_planning.py::test_every_recipe_inherits_base_config_and_forwards_shared_plan_fields[inkling2_parallax]" \
-            --deselect=tests/cli/test_serve.py::test_mixed_prefill_opt_in_reaches_export \
-            --deselect="tests/cli/test_serve.py::test_moe_decode_a16_flag_reaches_preparation[flag0-False-debug-serve]" \
-            --deselect="tests/cli/test_serve.py::test_moe_decode_a16_flag_reaches_preparation[flag1-True-debug-serve]" \
-            --deselect="tests/cli/test_serve.py::test_moe_decode_a16_flag_reaches_preparation[flag2-False-debug-serve]" \
-            --deselect=tests/cli/test_speculative_graph_budget.py::test_planning_rejects_graph_budget_below_required_endpoints \
-            --deselect="tests/cli/test_speculative_graph_budget.py::test_rebuild_metadata_preserves_the_selected_physical_graph_catalog[12]" \
             -q -ra
-      - name: Run SM103 component contract tests
+      - name: Run component contract tests
         env:
           CUDA_VISIBLE_DEVICES: ""
           HF_HUB_OFFLINE: "1"
         run: |
           .venv/bin/python -m pytest -q -ra \
+            tests/components/test_megamoe_contracts.py \
             tests/components/test_sm103_decode_components_contracts.py \
             tests/components/test_cooperative_sm_contract.py \
+            tests/components/test_collective_plan_choice.py \
+            tests/components/test_compressed_mla_split_swa.py \
             tests/components/test_functional_speculative_sampling.py \
-            tests/components/test_moe_functional.py
+            tests/components/test_vocabulary_filter.py \
+            tests/components/test_grammar_delivery_wiring.py \
+            tests/components/test_moe_functional.py \
+            tests/components/test_paged_attention_wiring.py \
+            tests/components/test_paged_batch_verify_pack.py \
+            tests/components/test_paged_nvfp4_contracts.py \
+            tests/components/test_pin_sparse_index_planes.py \
+            tests/components/test_dual_stream_overlap_ordering.py \
+            tests/components/test_external_stream_anchoring.py \
+            tests/components/test_side_streams.py \
+            tests/components/test_host_embedding.py \
+            tests/components/test_ds41_canonical_presplit.py \
+            tests/components/test_w4a8_canonical_presplit_fleet.py \
+            tests/components/test_dense_epilogues_wiring.py \
+            tests/components/test_deepseek_vision_state.py \
+            tests/components/test_weight_gather_and_vision_staging.py \
+            tests/components/test_sm120_pdl_fusion_wave.py \
+            tests/components/test_vram_diet_main_allocs.py \
+            tests/components/test_sm120_shared_components_fixes.py \
+            tests/components/test_fused_mhc_allreduce_wiring.py \
+            tests/components/test_hyperconnection_decode_pdl.py \
+            tests/components/test_image_sliding_attention.py \
+            tests/recipes/test_deepseek41_mxfp4_indexer_wiring.py \
+            tests/components/test_owner_topk_fused.py \
+            tests/components/test_sm_p2p_allgather_collectives.py \
+            tests/components/test_tiered_moe_canonical_atoms.py \
+            tests/recipes/test_deepseek41_dspark.py \
+            tests/recipes/test_minimax_m3_packed_speculation.py \
+            tests/recipes/test_qwen38_bootstrap.py \
+            tests/recipes/test_speculative_preparation_serialization.py \
+            tests/recipes/test_qwen38_native_mxfp8_lmhead.py \
+            tests/recipes/test_qwen38_public_qsa_api.py
       - name: Run CPU preparation pytest suite
         env:
           CUDA_VISIBLE_DEVICES: ""
@@ -152,27 +214,92 @@ jobs:
           export XDG_CONFIG_HOME="$test_home/config"
           export HF_HOME="$test_home/hf"
           export TIKTOKEN_CACHE_DIR="$test_home/tiktoken"
-          # Modules requiring CUDA devices, a Helios checkout, or incompatible tuning contracts are ignored;
-          # collecting CPU modules use targeted function-level deselections so other tests still run.
+          # Template tests use FLARE_TEST_TEMPLATE_DIR when provided and skip missing fixtures otherwise.
+          # Four parametrizations require canonical template bytes that are not available offline:
+          # - Muse Spark has no prepared fixture in the offline template bundle.
+          # - Nemotron Super's patch is absent from the pinned fixture generator.
+          # - Qwen3.5 dense and Qwen3.5-0.8B patches are absent from the pinned fixture generator.
           .venv/bin/python -m pytest tests/preparation \
             --ignore-glob="*_cuda.py" \
-            --ignore=tests/preparation/test_rebuild_manifest.py \
-            --ignore=tests/preparation/test_native_recipe_contract.py \
-            --ignore=tests/preparation/test_template_patches.py \
-            --ignore=tests/preparation/test_tuning.py \
-            --deselect=tests/preparation/test_benchmark_selection.py::test_subset_contract_without_decode \
-            --deselect=tests/preparation/test_capture_progress.py::test_complete_deepseek_catalog_is_rendered_without_losing_shapes \
-            --deselect=tests/preparation/test_collectives.py::test_collective_timing_waits_for_a_compiling_peer \
-            --deselect=tests/preparation/test_collectives.py::test_collective_race_contributions_are_exchanged_without_sharding \
-            --deselect=tests/preparation/test_collectives.py::test_peers_adopt_rank_zero_selections_and_disagreement_fails \
-            --deselect=tests/preparation/test_collectives.py::test_create_all_reduce_runtime_uses_static_pcie_channel \
-            --deselect=tests/preparation/test_contract.py::test_recipe_declares_sources_storage_cursors_and_frontend \
-            --deselect=tests/preparation/test_frontend_metadata.py::test_default_mode_uses_manually_declared_model_card_sampling \
-            --deselect=tests/preparation/test_frontend_metadata.py::test_glm_image_profile_validates_checkpoint_structure \
-            --deselect=tests/preparation/test_frontend_metadata.py::test_padded_grid_image_profile_validates_processor_and_vision_configs \
-            --deselect=tests/preparation/test_frontend_metadata.py::test_typed_settings_survive_publication_and_tensor_parallel_assembly \
-            --deselect=tests/preparation/test_model_tree.py::test_required_transformers_release_matches_the_prepare_pin \
-            --deselect=tests/preparation/test_selection_reconciliation.py::test_common_plans_reconcile_before_scratch_binding \
-            --deselect=tests/preparation/test_selection_reconciliation.py::test_duplicate_declarations_do_not_hide_local_disagreement \
-            --deselect=tests/preparation/test_weight_declarations.py::test_declared_container_fields_exist_on_their_dataclasses \
+            --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[muse_spark/chat_template.patch.json]" \
+            --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[nemotron_h/chat_template.super.patch.json]" \
+            --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[qwen38_dense/chat_template.qwen35.patch.json]" \
+            --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[qwen38_dense/chat_template.qwen35_08b.patch.json]" \
             -q -ra
+      - name: Run CPU recipe contract tests
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          HF_HUB_OFFLINE: "1"
+        run: |
+          .venv/bin/python -m pytest -q -ra \
+            tests/recipes/test_oneshot_allreduce_channel_sizing.py \
+            tests/recipes/test_steering_aot.py \
+            tests/recipes/test_deepseek4_hosts.py \
+            tests/recipes/test_deepseek41_hosts.py \
+            tests/recipes/test_steering_sidecar.py \
+            tests/recipes/test_glm53_steering_sidecar.py \
+            tests/recipes/test_deepseek41_canonical_resident_csf.py \
+            tests/recipes/test_deepseek41_moe_sm_reservation.py \
+            tests/recipes/test_deepseek41_scratch.py \
+            tests/recipes/test_deepseek41_tp3_clean_port.py \
+            tests/recipes/test_deepseek41_row_shard_prefill.py \
+            tests/recipes/test_deepseek41_staged.py \
+            tests/recipes/test_deepseek41_p2p_stream_wait.py \
+            tests/recipes/test_deepseek41_dcp3.py \
+            tests/recipes/test_deepseek41_zero_abi_vram_diet.py \
+            tests/recipes/test_deepseek41_main_export_fixes.py \
+            tests/recipes/test_deepseek41_vram_diet_policy.py \
+            tests/recipes/test_ergo_sm103.py \
+            tests/recipes/test_replicated_kv_contracts.py \
+            tests/mistral5/ \
+            tests/recipes/test_qwen38_binding_finalization.py \
+            tests/recipes/test_qwen38_moe.py
+      - name: Run CPU Kimi draft KV layout contracts
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          HF_HUB_OFFLINE: "1"
+        run: |
+          .venv/bin/python -m pytest -q -ra \
+            tests/recipes/test_kimi31_draft_kv_dtype.py
+      - name: Run CPU external draft snapshot contracts
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          HF_HUB_OFFLINE: "1"
+        run: |
+          .venv/bin/python -m pytest -q -ra \
+            tests/recipes/test_gemma4.py \
+            tests/recipes/test_gemma4_functional.py \
+            tests/frontend/test_gemma4_images.py \
+            tests/recipes/nemotron_h/test_config.py \
+            tests/recipes/nemotron_h/test_litetree_contracts.py \
+            tests/recipes/test_kimi3_preparation.py \
+            tests/recipes/test_muse_spark_preparation.py \
+            tests/recipes/test_qwen4_tether.py \
+            tests/recipes/test_qwen38_dense_dflash.py \
+            tests/recipes/test_qwen38_dense_variants.py \
+            tests/recipes/test_qwen38_dense_weights.py
+          .venv/bin/python -m pytest -q -ra \
+            tests/components/test_dflash2.py -k "draft_snapshot or dflash2_geometry_import"
+
+  depends-on-gate:
+    needs: [resolve-depends-on]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Fail if Depends-On resolution failed
+        if: ${{ needs.resolve-depends-on.result != 'success' }}
+        env:
+          RESOLVE_RESULT: ${{ needs.resolve-depends-on.result }}
+        run: |
+          echo "::error::resolve-depends-on did not succeed (result=${RESOLVE_RESULT}); failing Depends-On merge gate closed."
+          exit 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: depends-on-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/depends-on
+      - name: Enforce Depends-On merge gate
+        run: python3 tools/depends_on.py gate --plan "${RUNNER_TEMP}/depends-on/depends-on-plan.json"

@@ -122,7 +122,7 @@ def _make_case(
 
 def _assert_cuda_matches_cpu(*, functional=False, draft_context_lag=1, **kwargs):
     st_c, sl_c, gn_c, lv_c, inp_c, acc_c, lim_c, rng_c, comp_c, fr_c, sq_c, tc, vw = _make_case(**kwargs)
-    st_g = DeviceRequestState(**{f: getattr(st_c, f).cuda().clone() for f in st_c.__dataclass_fields__})
+    st_g = DeviceRequestState(**{f: (None if getattr(st_c, f) is None else getattr(st_c, f).cuda().clone()) for f in st_c.__dataclass_fields__})
     if hasattr(st_c, "ple_history"):
         st_g.ple_history = st_c.ple_history.cuda().clone()
     sl_g = sl_c.cuda()
@@ -398,13 +398,14 @@ def _build_pooled_rank(seed, *, consumed, history, backing):
 
 
 def _snapshot_and_restore(rank):
-    saved_state = {f: getattr(rank.state, f).clone() for f in rank.state.__dataclass_fields__}
+    saved_state = {f: (None if getattr(rank.state, f) is None else getattr(rank.state, f).clone()) for f in rank.state.__dataclass_fields__}
     saved_hist = rank.state.ple_history.clone()
     saved_rng = (rank.rng.generation.clone(), rank.rng.target_offset.clone())
 
     def restore():
         for f, v in saved_state.items():
-            getattr(rank.state, f).copy_(v)
+            if v is not None:
+                getattr(rank.state, f).copy_(v)
         rank.state.ple_history.copy_(saved_hist)
         rank.rng.generation.copy_(saved_rng[0])
         rank.rng.target_offset.copy_(saved_rng[1])
@@ -545,7 +546,7 @@ def test_fused_speculative_commit_dynamic_inputs_no_survival_and_fallback():
     st_c, sl_c, gn_c, lv_c, inp_c, acc_c, lim_c, rng_c, comp_c, fr_c, sq_c, tc, vw = _make_case(
         batch=4, capacity=8, width=8, with_history=True, with_rng=True, with_records=True, with_limits=True, seed=91,
     )
-    st_g = DeviceRequestState(**{f: getattr(st_c, f).cuda().clone() for f in st_c.__dataclass_fields__})
+    st_g = DeviceRequestState(**{f: (None if getattr(st_c, f) is None else getattr(st_c, f).cuda().clone()) for f in st_c.__dataclass_fields__})
     st_g.ple_history = st_c.ple_history.cuda().clone()
     acc_g = SpeculativeAcceptance(**{f: getattr(acc_c, f).cuda().clone() for f in acc_c.__dataclass_fields__})
     rng_g = SpeculativeRngState(rng_c.generation.cuda().clone(), rng_c.target_offset.cuda().clone())
@@ -595,7 +596,7 @@ def test_fused_speculative_commit_dynamic_inputs_no_survival_and_fallback():
             with_history=True, with_rng=True, with_records=True, with_limits=False, seed=97 + width,
         )
         comp_c2 = replace(comp_c2, speculative_survival=None)
-        st_g2 = DeviceRequestState(**{f: getattr(st_c2, f).cuda().clone() for f in st_c2.__dataclass_fields__})
+        st_g2 = DeviceRequestState(**{f: (None if getattr(st_c2, f) is None else getattr(st_c2, f).cuda().clone()) for f in st_c2.__dataclass_fields__})
         st_g2.ple_history = st_c2.ple_history.cuda().clone()
         acc_g2 = SpeculativeAcceptance(**{f: getattr(acc_c2, f).cuda().clone() for f in acc_c2.__dataclass_fields__})
         rng_g2 = SpeculativeRngState(rng_c2.generation.cuda().clone(), rng_c2.target_offset.cuda().clone())
@@ -630,7 +631,7 @@ def test_fused_speculative_commit_dynamic_inputs_no_survival_and_fallback():
         batch=64, capacity=64, width=32, token_capacity=32,
         with_history=True, with_rng=True, with_records=True, with_limits=True, seed=103,
     )
-    st_fg = DeviceRequestState(**{f: getattr(st_f, f).cuda().clone() for f in st_f.__dataclass_fields__})
+    st_fg = DeviceRequestState(**{f: (None if getattr(st_f, f) is None else getattr(st_f, f).cuda().clone()) for f in st_f.__dataclass_fields__})
     st_fg.ple_history = st_f.ple_history.cuda().clone()
     acc_fg = SpeculativeAcceptance(**{f: getattr(acc_f, f).cuda().clone() for f in acc_f.__dataclass_fields__})
     rng_fg = SpeculativeRngState(rng_f.generation.cuda().clone(), rng_f.target_offset.cuda().clone())
@@ -655,3 +656,165 @@ def test_fused_speculative_commit_dynamic_inputs_no_survival_and_fallback():
     assert torch.equal(st_f.consumed_tokens, st_fg.consumed_tokens.cpu())
     assert torch.equal(st_f.ple_history, st_fg.ple_history.cpu())
     assert torch.equal(comp_f.records, comp_fg.records.cpu())
+
+
+@torch.no_grad()
+def test_compact_logprobs_gather_compile_forward_and_cuda_graph_replay():
+    """Verify compact_logits=True -> _requested_logit_row_gather -> real PreparedLogprobs under compile_forward & CUDAGraph."""
+    batch, width, tokens, vocab, capacity = 2, 4, 5, 256, 4
+    device = torch.device("cuda")
+    gen = torch.Generator(device="cpu").manual_seed(4216)
+
+    def _make_setup(*, compact: bool, logits_buf: torch.Tensor):
+        st = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=capacity)
+        for s in range(capacity):
+            admission = RequestAdmission(
+                generation=11, seed=900 + s, max_new_tokens=64,
+                temperature=1.0, top_k=0, top_p=1.0,
+            )
+            st.admit(s, admission, [1, 2], consumed_tokens=2)
+            st.pending_token[s] = 5 + s
+            st.generated_tokens[s] = 1
+        slots = torch.tensor([0, 1], dtype=torch.int32, device=device)
+        gens = torch.tensor([11, 11], dtype=torch.int64, device=device)
+        live = torch.tensor([2], dtype=torch.int32, device=device)
+        inputs = torch.tensor(
+            [[5, 10, 11, 12], [6, 20, 21, 22]], dtype=torch.int64, device=device
+        )
+        acc = SpeculativeAcceptance.allocate(batch, width, device)
+        acc.token_ids.copy_(
+            torch.tensor([[10, 11, 12, 13], [20, 21, 22, 23]], dtype=torch.int64, device=device)
+        )
+        acc.proposed_count.copy_(torch.tensor([3, 4], dtype=torch.int32, device=device))
+        acc.accepted_drafts.copy_(torch.tensor([2, 3], dtype=torch.int32, device=device))
+        acc.offered_drafts.fill_(width - 1)
+        acc.valid.fill_(True)
+        acc.rng_increment.fill_(4)
+        acc.survival.fill_(0.5)
+        limits = torch.tensor([3, 4], dtype=torch.int32, device=device)
+        rng = SpeculativeRngState.allocate(device, capacity=capacity)
+        rng.generation.fill_(11)
+        comp = CompletionOutputs.allocate((2, capacity, VECTOR_TOKENS_FIELD + width), device=device)
+        frame = torch.tensor([0], dtype=torch.int32, device=device)
+        seq = torch.tensor([1], dtype=torch.int64, device=device)
+        commit = PreparedSpeculativeStateCommit(
+            st, acc, inputs, slots, gens, live, comp, frame, seq,
+            logits=logits_buf, rng=rng, token_limits=limits,
+            compact_logits=compact, verification_width=width,
+        )
+        commit.prepare()
+        commit.functional()
+        saved_state = {f: (None if getattr(st, f) is None else getattr(st, f).clone()) for f in st.__dataclass_fields__}
+        saved_rng = (rng.generation.clone(), rng.target_offset.clone())
+
+        def restore(*, sentinel: int = -999):
+            for f, v in saved_state.items():
+                if v is not None:
+                    getattr(st, f).copy_(v)
+            rng.generation.copy_(saved_rng[0])
+            rng.target_offset.copy_(saved_rng[1])
+            comp.records.zero_()
+            comp.logprobs.fill_(sentinel)
+            if comp.speculative_survival is not None:
+                comp.speculative_survival.fill_(-1.0)
+
+        return SimpleNamespace(
+            state=st, acc=acc, inputs=inputs, slots=slots, gens=gens, live=live,
+            limits=limits, rng=rng, comp=comp, frame=frame, seq=seq,
+            commit=commit, restore=restore,
+        )
+
+    base_compact = (torch.randn((tokens, vocab), generator=gen) * 0.5).to(torch.bfloat16).to(device)
+    sample_indices = torch.tensor([0, 1, 1, 1, 2, 3, 4, 4], dtype=torch.int64, device=device)
+    compact_buf = base_compact.clone()
+    dense_buf = base_compact[sample_indices].view(batch, width, vocab).contiguous()
+
+    compact_ctx = _make_setup(compact=True, logits_buf=compact_buf)
+    dense_ctx = _make_setup(compact=False, logits_buf=dense_buf)
+
+    # Dense reference logprobs for both slots with finite logits.
+    dense_ctx.restore(sentinel=-999)
+    dense_ctx.comp.requested.copy_(torch.tensor([1, 1, 0, 0], dtype=torch.int32, device=device))
+    dense_ctx.commit(dense_buf, acceptance=dense_ctx.acc, inputs=dense_ctx.inputs, token_limits=dense_ctx.limits)
+    torch.cuda.synchronize()
+    expected_lp_slot0 = dense_ctx.comp.logprobs[0, 0].clone()
+    expected_lp_slot1 = dense_ctx.comp.logprobs[0, 1].clone()
+    assert (expected_lp_slot0[:3, 0] == torch.tensor([10, 11, 12], dtype=torch.int32, device=device)).all()
+    assert (expected_lp_slot1[:4, 0] == torch.tensor([20, 21, 22, 23], dtype=torch.int32, device=device)).all()
+
+    compiled = compile_forward(
+        lambda: compact_ctx.commit(
+            compact_buf,
+            acceptance=compact_ctx.acc,
+            inputs=compact_ctx.inputs,
+            token_limits=compact_ctx.limits,
+            sample_indices=sample_indices,
+        ).emitted_count
+    )
+
+    # Warmup compile_forward eagerly on CUDA before capturing the graph.
+    compact_ctx.restore(sentinel=-999)
+    compact_ctx.comp.requested.copy_(torch.tensor([1, 1, 0, 0], dtype=torch.int32, device=device))
+    emitted_warm = compiled()
+    torch.cuda.synchronize()
+    assert emitted_warm.cpu().tolist() == [3, 4]
+    assert torch.equal(compact_ctx.comp.logprobs[0, 0], expected_lp_slot0)
+    assert torch.equal(compact_ctx.comp.logprobs[0, 1], expected_lp_slot1)
+
+    # Poison allocator memory with NaNs before graph capture so unrequested rows in
+    # the capture pool's torch.empty((batch, width, vocab)) start NaN-contaminated.
+    poison = torch.full((batch, width, vocab), float("nan"), dtype=torch.bfloat16, device=device)
+    del poison
+
+    # Capture ONE CUDA graph and replay while toggling completion.requested across 0 and 1
+    # with NaN-poisoned unrequested compact logit rows.
+    compact_ctx.restore(sentinel=-999)
+    compact_ctx.comp.requested.copy_(torch.tensor([0, 0, 0, 0], dtype=torch.int32, device=device))
+    graph = torch.cuda.CUDAGraph()
+    torch.cuda.synchronize()
+    with torch.cuda.graph(graph):
+        emitted_g = compiled()
+    torch.cuda.synchronize()
+
+    # Case 1: requested=[0, 0] with all compact logits NaN -> logprobs untouched, commit succeeds.
+    compact_buf.fill_(float("nan"))
+    compact_ctx.restore(sentinel=-999)
+    compact_ctx.comp.requested.copy_(torch.tensor([0, 0, 0, 0], dtype=torch.int32, device=device))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert emitted_g.cpu().tolist() == [3, 4]
+    assert (compact_ctx.comp.logprobs[0, :2] == -999).all()
+
+    # Case 2: requested=[1, 0] with slot 1's source rows (2, 3, 4) NaN-poisoned.
+    compact_buf.copy_(base_compact)
+    compact_buf[2:].fill_(float("nan"))
+    compact_ctx.restore(sentinel=-999)
+    compact_ctx.comp.requested.copy_(torch.tensor([1, 0, 0, 0], dtype=torch.int32, device=device))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(compact_ctx.comp.logprobs[0, 0], expected_lp_slot0)
+    assert (compact_ctx.comp.logprobs[0, 1] == -999).all()
+
+    # Case 3: requested=[0, 1] with slot 0's source rows (0, 1) NaN-poisoned.
+    compact_buf.copy_(base_compact)
+    compact_buf[:2].fill_(float("nan"))
+    compact_ctx.restore(sentinel=-999)
+    compact_ctx.comp.requested.copy_(torch.tensor([0, 1, 0, 0], dtype=torch.int32, device=device))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert (compact_ctx.comp.logprobs[0, 0] == -999).all()
+    assert torch.equal(compact_ctx.comp.logprobs[0, 1], expected_lp_slot1)
+
+    # Case 4: requested=[1, 1] with finite logits -> both slots match dense reference bit-exactly,
+    # and steady-state CUDA graph replay allocates zero additional device memory.
+    compact_buf.copy_(base_compact)
+    compact_ctx.restore(sentinel=-999)
+    compact_ctx.comp.requested.copy_(torch.tensor([1, 1, 0, 0], dtype=torch.int32, device=device))
+    alloc_before = torch.cuda.memory_allocated()
+    for _ in range(3):
+        compact_ctx.restore(sentinel=-999)
+        graph.replay()
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_allocated() == alloc_before
+    assert torch.equal(compact_ctx.comp.logprobs[0, 0], expected_lp_slot0)
+    assert torch.equal(compact_ctx.comp.logprobs[0, 1], expected_lp_slot1)

@@ -112,7 +112,32 @@ class Glm53Parameters(RecipeParameters):
         status_label=lambda v: f"draft projections {v.upper()}" if v else None,
         in_dict=False,
     )
+    vocabulary_parallel_sampling: bool = param(
+        False,
+        flag="--vocabulary-parallel-sampling",
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        manifest_key="speculation.vocabulary_parallel_sampling",
+        requires_speculation=True,
+        default_label="full-vocabulary sampling",
+        help="prepare vocabulary-sharded MTP proposals and filtered block rejection sampling on single-host SM120 TP2/TP4",
+        status_label=lambda v: "vocabulary-parallel block sampling" if v else None,
+        in_dict=False,
+    )
+    steering_sidecar: str | None = param(
+        None,
+        flag="--steering-sidecar",
+        metavar="PATH",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help="path to a steering safetensors sidecar; v2 supports rank 1..3 orthonormal directions, scalar or vector"
+             " strength, and optional post_o_proj read_basis, with per-request scaling by"
+             " core_parameters.steering_scale in [0, 1]; pre_o_proj is not implemented",
+        status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
+    )
     # Recipe capability constraints (never CLI flags or manifest entries).
+    vocabulary_parallel_world_sizes: tuple[int, ...] = (2, 4)
     row_shard_prefill_world_sizes: tuple[int, ...] = (2, 4)
 
     def __post_init__(self):
@@ -122,9 +147,17 @@ class Glm53Parameters(RecipeParameters):
             raise TypeError("row_shard_attention must be a boolean")
         if self.draft_projection_quantization not in (None, "nvfp4"):
             raise ValueError("draft_projection_quantization must be None or 'nvfp4'")
+        if type(self.vocabulary_parallel_sampling) is not bool:
+            raise TypeError("vocabulary_parallel_sampling must be a boolean")
+        if self.steering_sidecar is not None and (
+            not isinstance(self.steering_sidecar, str) or not self.steering_sidecar.strip()
+        ):
+            raise ValueError("steering_sidecar must be None or a non-empty path string")
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
+        if self.vocabulary_parallel_sampling:
+            sizes = tuple(size for size in sizes if size in self.vocabulary_parallel_world_sizes)
         if self.row_shard_prefill:
             sizes = tuple(size for size in sizes if size in self.row_shard_prefill_world_sizes)
         return sizes
@@ -134,8 +167,26 @@ class Glm53Parameters(RecipeParameters):
         if self.draft_projection_quantization is not None:
             if self.speculation is None or self.speculation.draft_tokens < 1:
                 raise UsageError("draft projection quantization requires positive learned draft depth")
+        if self.vocabulary_parallel_sampling:
+            if self.speculation is None or self.speculation.draft_tokens < 1:
+                raise UsageError("vocabulary-parallel sampling requires positive learned draft depth")
+            if context.world_size is not None and context.world_size not in self.vocabulary_parallel_world_sizes:
+                supported = " or ".join(map(str, self.vocabulary_parallel_world_sizes))
+                raise UsageError(
+                    f"--vocabulary-parallel-sampling is not supported at TP{context.world_size} for {context.alias};"
+                    f" select {supported} GPUs"
+                )
+            if context.gpus and not all(gpu.capability == (12, 0) for gpu in context.gpus):
+                raise UsageError("--vocabulary-parallel-sampling on GLM-5.3 currently requires SM120 GPUs")
+            hosts = {getattr(gpu, "host", None) for gpu in context.gpus if getattr(gpu, "host", None) is not None}
+            if len(hosts) > 1:
+                raise UsageError("--vocabulary-parallel-sampling on GLM-5.3 currently requires a single host")
         if self.row_shard_attention and not self.row_shard_prefill:
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
+        if self.steering_sidecar is not None:
+            sidecar_path = Path(self.steering_sidecar).expanduser()
+            if not sidecar_path.is_file():
+                raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
         if self.row_shard_prefill:
             if context.world_size is not None:
                 if context.world_size < 2:
@@ -151,6 +202,10 @@ class Glm53Parameters(RecipeParameters):
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if context.world_size is not None and context.world_size > 1:
+            # The base estimate divides one BF16 token embedding across ranks, but each rank loads it whole.
+            embedding_bytes = _VOCAB_SIZE * _HIDDEN_SIZE * 2
+            weights_bytes += embedding_bytes - embedding_bytes // context.world_size
         if (
             self.draft_quantization.draft_head_quantization == "nvfp4"
             and self.speculation is not None
@@ -166,6 +221,8 @@ class Glm53Parameters(RecipeParameters):
         entries = super().manifest_parameters(context)
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.draft_projection_quantization"]
+        if self.speculation is None or not self.vocabulary_parallel_sampling:
+            entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
         return entries
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:
@@ -179,6 +236,8 @@ class Glm53Parameters(RecipeParameters):
                     continue
                 if arg == "--draft-projection-quantization":
                     skip_next = True
+                    continue
+                if arg == "--vocabulary-parallel-sampling":
                     continue
                 filtered.append(arg)
             return filtered
@@ -194,6 +253,15 @@ class Glm53Parameters(RecipeParameters):
             result["speculation"] = {
                 **result["speculation"],
                 "draft_projection_quantization": self.draft_projection_quantization,
+            }
+        if (
+            self.speculation is not None
+            and self.vocabulary_parallel_sampling
+            and isinstance(result.get("speculation"), dict)
+        ):
+            result["speculation"] = {
+                **result["speculation"],
+                "vocabulary_parallel_sampling": True,
             }
         return result
 
@@ -216,7 +284,10 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
         resolved_offload = TieredMoeAttachment.resolve_parameters(
-            plan.parameters.tiered_moe_offload, model_tag="glm53", hub_cache=plan.hub_cache,
+            plan.parameters.tiered_moe_offload,
+            model_tag="glm53",
+            hub_cache=plan.hub_cache,
+            world_size=plan.world_size,
         )
         prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
     config = PreparationConfig(
@@ -227,8 +298,13 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         # SM103 runs routed experts through trtllm-gen with NVFP4 activations at every size.
         expert_activation="a4" if any(gpu.capability == (10, 3) for gpu in plan.gpus) else "a16",
         # Expanded scales take 2 x 288 x 4096 x 2048 / 16 bytes per routed layer over the ranks: about
-        # 4.9 GB per rank at TP4, which GB10 holds beside its weights, but 9.7 GB at TP2, which it does not.
-        expand_expert_scales=plan.world_size >= 4 or plan.parameters.tiered_moe_offload.uses_shared_extents,
+        # 4.9 GB per rank at TP4 and 9.7 GB at TP2. On SM121 (GB10), keeping inline CSF scales avoids
+        # the 4.9 GB footprint and speeds up higher-concurrency decode (C>=8), trading ~1 ms at 1x4/2x4
+        # and ~1-2% prefill throughput.
+        expand_expert_scales=(
+            (plan.world_size >= 4 and not any(gpu.capability == (12, 1) for gpu in plan.gpus))
+            or plan.parameters.tiered_moe_offload.uses_shared_extents
+        ),
     )
     # A refusal or a failed template download is reported here, before any rank starts, so that its guidance
     # reaches the command line at every rank count; a rank that fails during preparation prints a traceback.

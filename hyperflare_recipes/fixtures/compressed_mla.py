@@ -5,6 +5,7 @@
 """Finite mixed-format latent records for compressed-attention tuning."""
 
 import torch
+from b12x.gemm import wo_projection
 from b12x.preparation import PreparedCall
 from b12x.attention._shared.mla.compressed_reference import (
     pack_compressed_sparse_mla_kv_cache_reference, pack_deepseek_v41_cache_reference,
@@ -14,15 +15,70 @@ from ignition.preparation.scratch import planned_scratch
 
 
 class Inputs:
-    def __init__(self, query, window, indexed, binding, cache_format, window_page_size, indexed_page_size):
+    def __init__(self, query, window, indexed, binding, cache_format, window_page_size, indexed_page_size,
+                 *, fused_mxfp8_wo=False, mxfp8_heads_per_group=None, positions_dtype=torch.int64,
+                 cos_sin_dtype=torch.float32, cos_sin_stride=64,
+                 swa_history_present: bool = False,
+                 mxfp8_inv_rope_heads_per_group: int = 0):
         device = query.device
         generator = torch.Generator(device=device).manual_seed(410528)
         self.binding = {name: None if value is None else torch.empty_like(value) for name, value in binding.items()}
         q = self.binding["q"]
         q.normal_(std=.2, generator=generator)
         self.query_seed = q.clone()
-        self.out = torch.empty_like(q)
+        self.fused_mxfp8_wo = bool(fused_mxfp8_wo)
+        self.mxfp8_wo_bases = None
+        self.mxfp8_wo_out = None
+        self.positions = None
+        self.cos_sin_cache = None
+        self.mxfp8_heads_per_group = None
+        self.out_mxfp8_values = None
+        self.out_mxfp8_scale_mma = None
+        hpg_inv = int(mxfp8_inv_rope_heads_per_group)
+        if self.fused_mxfp8_wo:
+            if mxfp8_heads_per_group is None:
+                raise ValueError("fused MXFP8 WO fixture inputs require mxfp8_heads_per_group")
+            rows, heads = int(q.shape[0]), int(q.shape[1])
+            hpg = int(mxfp8_heads_per_group)
+            if hpg <= 0 or heads % hpg != 0:
+                raise ValueError(f"mxfp8_heads_per_group ({hpg}) must be positive and divide query heads ({heads})")
+            if positions_dtype not in (torch.int32, torch.int64):
+                raise ValueError(f"fused MXFP8 WO positions_dtype must be int32 or int64, got {positions_dtype}")
+            if cos_sin_dtype not in (torch.float32, torch.bfloat16):
+                raise ValueError(f"fused MXFP8 WO cos_sin_dtype must be float32 or bfloat16, got {cos_sin_dtype}")
+            stride = int(cos_sin_stride)
+            if stride < 64:
+                raise ValueError(f"fused MXFP8 WO cos_sin_stride must be >= 64, got {stride}")
+            groups = heads // hpg
+            group_width = hpg * int(q.shape[2])
+            val_shape, sr_shape, sm_shape = wo_projection.input_storage_shapes(rows, groups, group_width)
+            self.mxfp8_wo_bases = (
+                torch.empty(val_shape, dtype=torch.float8_e4m3fn, device=device),
+                torch.empty(sr_shape, dtype=torch.uint8, device=device),
+                torch.empty(sm_shape, dtype=torch.uint8, device=device),
+            )
+            self.mxfp8_wo_out = wo_projection.input_rows_from_bases(*self.mxfp8_wo_bases, groups=groups)
+            self.positions = torch.arange(rows, dtype=positions_dtype, device=device)
+            self.cos_sin_cache = torch.zeros((rows, stride), dtype=cos_sin_dtype, device=device)
+            self.cos_sin_cache[:, :32].fill_(1.0)
+            self.mxfp8_heads_per_group = hpg
+            self.out = None
+        elif hpg_inv > 0:
+            rows, heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+            groups = heads // hpg_inv
+            group_width = hpg_inv * head_dim
+            m_tiles = (rows + 127) // 128
+            k_tiles = hpg_inv * (head_dim // 128)
+            vals_shape = (rows, group_width) if groups == 1 else (groups, rows, group_width)
+            self.out = None
+            self.out_mxfp8_values = torch.empty(vals_shape, dtype=torch.float8_e4m3fn, device=device)
+            self.out_mxfp8_scale_mma = torch.empty((groups, m_tiles, k_tiles, 32, 4, 4), dtype=torch.uint8, device=device)
+        else:
+            self.out = torch.empty_like(q)
         self.sink = torch.zeros(q.shape[1], device=device)
+        self.q_angles = torch.zeros((q.shape[0], 64), dtype=torch.float32, device=device)
+        self.q_angles[:, :32].fill_(1.0)
+
         def pack(values, page_size, kind):
             if cache_format == "deepseek_v4":
                 return pack_compressed_sparse_mla_kv_cache_reference(
@@ -33,8 +89,18 @@ class Inputs:
         self.window = torch.empty_strided((1, window.shape[1]), window.stride(), dtype=torch.uint8, device=device)
         values = torch.randn((page_size, 512), dtype=torch.bfloat16, device=device, generator=generator) * .2
         self.window.copy_(pack(values, page_size, "swa"))
+        self.swa_history = None
+        self.swa_history_rows = None
+        if swa_history_present:
+            hist_values = torch.randn((128, 512), dtype=torch.bfloat16, device=device, generator=generator) * .2
+            self.swa_history = pack(hist_values, 128, "swa")
+            self.swa_history_rows = torch.zeros((1,), dtype=torch.int64, device=device)
+        logical_page = (128 + page_size) if swa_history_present else page_size
         width = binding["swa_indices"].shape[1]
-        self.binding["swa_indices"].copy_(torch.arange(width, dtype=torch.int32, device=device)[None] % page_size)
+        offset = page_size if swa_history_present else 0
+        self.binding["swa_indices"].copy_(
+            (torch.arange(width, dtype=torch.int32, device=device)[None] + offset) % logical_page
+        )
         self.binding["swa_lengths"].fill_(width)
         self.indexed = None
         if indexed is not None:
@@ -50,20 +116,82 @@ class Inputs:
                 # Repeated physical pages also cover small prepared logical contexts.
                 table.copy_(torch.arange(table.shape[1], dtype=torch.int32, device=device)[None] % pages)
                 self.binding["indexed_indices"].remainder_(table.shape[1] * page_size)
+            req_ids = self.binding.get("indexed_request_ids")
+            if req_ids is not None:
+                req_ids.zero_()
 
     @property
     def nbytes(self):
-        return sum(value.nbytes for value in (*self.binding.values(), self.window, self.indexed, self.out, self.sink, self.query_seed)
-                   if value is not None)
+        extras = () if self.mxfp8_wo_bases is None else (*self.mxfp8_wo_bases, self.positions, self.cos_sin_cache)
+        return sum(
+            value.nbytes
+            for value in (
+                *self.binding.values(), self.window, self.swa_history,
+                self.swa_history_rows, self.indexed, self.out,
+                self.out_mxfp8_values, self.out_mxfp8_scale_mma, self.sink,
+                self.query_seed, self.q_angles, *extras,
+            )
+            if value is not None
+        )
 
     def produce(self):
         self.binding["q"].copy_(self.query_seed)
 
 
 def benchmark_call(state, *, inputs, workspace):
+    from hyperflare_recipes.components.compressed_mla import (
+        _mla_bind_accepts_q_angles,
+        _mla_forward_accepts_q_angles,
+        _split_swa_run_kwargs,
+        state_uses_mxfp8_inv_rope_out,
+        state_uses_q_rope,
+        state_uses_swa_history,
+    )
+
     inputs = inputs()
     scratch = planned_scratch(state.scratch_specs(), workspace)
-    binding = state.bind_for_preparation(scratch=scratch, **inputs.binding)
-    return PreparedCall(run=lambda: state.run(binding, swa_k_cache=inputs.window,
-        indexed_k_cache=inputs.indexed, attn_sink=inputs.sink, sm_scale=512 ** -.5, out=inputs.out),
-        produce=inputs.produce, output=inputs.out, owners=(inputs, scratch, binding))
+    uses_swa_history = state_uses_swa_history(state)
+    swa_history = getattr(inputs, "swa_history", None)
+    swa_history_rows = getattr(inputs, "swa_history_rows", None)
+    if (swa_history is not None or swa_history_rows is not None) and not uses_swa_history:
+        raise RuntimeError(
+            "split-SWA compressed MLA fixture requires a prepared state with uses_swa_history=True"
+        )
+    uses_rope = state_uses_q_rope(state)
+    uses_mxfp8 = state_uses_mxfp8_inv_rope_out(state)
+    bind_args = dict(inputs.binding)
+    if uses_rope and _mla_bind_accepts_q_angles():
+        bind_args["q_angles"] = inputs.q_angles
+    binding = state.bind_for_preparation(scratch=scratch, **bind_args)
+    run_kw = _split_swa_run_kwargs(
+        swa_history, swa_history_rows, required=uses_swa_history
+    )
+    if uses_rope and _mla_forward_accepts_q_angles():
+        run_kw["q_angles"] = inputs.q_angles
+    if inputs.fused_mxfp8_wo:
+        return PreparedCall(
+            run=lambda: state.run(
+                binding, swa_k_cache=inputs.window, indexed_k_cache=inputs.indexed,
+                attn_sink=inputs.sink, sm_scale=512 ** -.5,
+                mxfp8_wo_out=inputs.mxfp8_wo_out, positions=inputs.positions,
+                cos_sin_cache=inputs.cos_sin_cache,
+                mxfp8_heads_per_group=inputs.mxfp8_heads_per_group, **run_kw,
+            ),
+            produce=inputs.produce,
+            output=inputs.mxfp8_wo_bases[0],
+            owners=(inputs, scratch, binding),
+        )
+    if uses_mxfp8:
+        run_kw["out_mxfp8_values"] = inputs.out_mxfp8_values
+        run_kw["out_mxfp8_scale_mma"] = inputs.out_mxfp8_scale_mma
+        run_kw["inv_rope_angles"] = inputs.q_angles
+    out_arg = None if uses_mxfp8 else inputs.out
+    return PreparedCall(
+        run=lambda: state.run(
+            binding, swa_k_cache=inputs.window, indexed_k_cache=inputs.indexed,
+            attn_sink=inputs.sink, sm_scale=512 ** -.5, out=out_arg, **run_kw,
+        ),
+        produce=inputs.produce,
+        output=inputs.out_mxfp8_values if uses_mxfp8 else inputs.out,
+        owners=(inputs, scratch, binding),
+    )

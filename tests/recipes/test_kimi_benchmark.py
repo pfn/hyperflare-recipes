@@ -122,7 +122,10 @@ def test_kimi_adapter_passes_benchmark_selection_and_precision(monkeypatch, tmp_
         planning.fit(model.recipe, model.checkpoint, devices, parameters=params, reserve_bytes=0),
         benchmark_selection=selection,
     )
-    (tmp_path / "dspark").mkdir()
+    embedded_dir = tmp_path / "dspark"
+    embedded_dir.mkdir()
+    (embedded_dir / "config.json").write_text("{}")
+    (embedded_dir / "model.safetensors").write_text("")
     monkeypatch.setattr("ignition.preparation.rank_group.prepare_group",
                         lambda snapshot, config, prepare, **kwargs: config)
     config = model.recipe.prepare(tmp_path, plan, compile_forwards=True, kernel_cache=None, progress=None)
@@ -163,7 +166,11 @@ def test_kimi_benchmark_state_covers_backed_histories_requests_and_rng():
         assert state[f"cache.{name}"].shape == (5, *tensor.shape[1:])
         assert state[f"cache.{name}"].data_ptr() == tensor.data_ptr()
     for field in fields(requests):
-        assert state[f"request.{field.name}"] is getattr(requests, field.name)
+        value = getattr(requests, field.name)
+        if isinstance(value, torch.Tensor):
+            assert state[f"request.{field.name}"] is value
+        else:
+            assert f"request.{field.name}" not in state
     for field in fields(speculation.rng):
         assert state[f"speculation.rng.{field.name}"] is getattr(speculation.rng, field.name)
     assert state["speculation.generation"] is speculation.generation

@@ -4,7 +4,7 @@
 
 """Prepare a single- or multi-rank Gemma 4 text and Assistant MTP graph catalog."""
 
-import contextlib
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
@@ -22,6 +22,7 @@ from ignition.components.capacity import (
     speculative_token_capacity,
 )
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from hyperflare_recipes.components.mixed_batch import (
     PreparedMixedBatch,
     PreparedMixedGeneration,
@@ -40,8 +41,11 @@ from hyperflare_recipes.components.packed_prefill import (
     require_packed_prefill_support,
 )
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
+from hyperflare_recipes.components.weights import transient_storage_context
+from ignition.components.vision_state import PrefillVisionInputs, VisionState
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.prompt_logprobs import (
     PreparedScoredPrefill,
@@ -59,9 +63,16 @@ from ignition.preparation.capture import capture_forwards
 from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
-from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime, create_dma_all_reduce_runtime
+from hyperflare_recipes.components.collectives import (
+    DMA_PREFILL_TOKENS,
+    create_all_gather_runtime,
+    create_all_reduce_runtime,
+    create_dma_all_reduce_runtime,
+    one_shot_all_reduce_tokens,
+)
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
+from hyperflare_recipes.components.image_specs import gemma4_image_spec
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from ignition.preparation.frontend import prepare_frontend
 from ignition.preparation.host_memory import release_unused
@@ -74,10 +85,12 @@ from ignition.progress import phase
 
 from .frontend import chat_template_asset
 from .config import PAGE_TOKENS
-from .contract import prepare as prepare_contract
+from .contract import VISION_FRONTEND, prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch, SoftcappedResume
-from .pool import ContinuationPool, continuation_layout, page_bytes
+from .pool import ContinuationPool, continuation_layout, page_bytes, resolve_kv_dtype
 from .speculative import PreparedContext, PreparedMixedRound, PreparedRound
+from .vision import PreparedVision, VisionMetadata, VisionScratch
+from .vision_state import FEATURES, PATCH_CAPACITIES, PreparedVisionGeneration, VisionInputs
 from .weights import ModelWeights
 from .recipe import Gemma4Parameters, RECIPE
 from ignition.preparation.bootstrap import BasePreparationConfig
@@ -95,7 +108,9 @@ class PreparationConfig(BasePreparationConfig):
     hosts: tuple[str, ...] | None = None
     minimum_pages: int = 8
     hub_cache: Path | None = None
-    draft_checkpoint: Path | None = None
+    draft_checkpoint: Path | str | None = None
+    draft_is_embedded: bool = False
+    draft_source: tuple[str, str] | None = None
 
     @property
     def native_dense_activations(self) -> bool:
@@ -145,6 +160,14 @@ class PreparationConfig(BasePreparationConfig):
         return max((mixed_sample_rows(b, w) for _, b, w, _ in self.mixed_shapes), default=0)
 
     @property
+    def kv_cache_dtype(self) -> str:
+        return self.parameters.kv_cache_dtype.dtype
+
+    @property
+    def kv_dtype(self) -> torch.dtype:
+        return resolve_kv_dtype(self.kv_cache_dtype)
+
+    @property
     def speculative_shapes(self):
         return (
             speculative_shapes(self.max_active, self.speculative_widths, self.speculative_token_capacity)
@@ -156,9 +179,32 @@ class PreparationConfig(BasePreparationConfig):
     def decode_tokens(self):
         return max((b * w for b, w in self.speculative_shapes), default=request_capacity(self.max_active))
 
+    @property
+    def all_reduce_tokens(self) -> int:
+        packed_one_shot = max(
+            (packed for _, _, packed in self.packed_prefill_shapes if not _uses_prefill_dma("packed_prefill", packed)),
+            default=0,
+        )
+        mixed_one_shot = max(
+            (
+                mixed_token_capacity(b, w, p)
+                for _, b, w, p in self.mixed_shapes
+                if not _uses_prefill_dma("mixed", mixed_token_capacity(b, w, p), width=w)
+            ),
+            default=0,
+        )
+        return one_shot_all_reduce_tokens(
+            decode_tokens=max(self.decode_tokens, request_capacity(self.max_active)),
+            prefill_capacities=prefill_capacities(self.prefill_chunk_size),
+            dma_threshold=DMA_PREFILL_TOKENS,
+            prompt_logprobs=self.prompt_logprobs,
+            extra_tokens=max(packed_one_shot, mixed_one_shot),
+        )
+
     def __post_init__(self):
         if not isinstance(self.parameters, Gemma4Parameters):
             raise TypeError("Gemma 4 PreparationConfig requires Gemma4Parameters")
+        resolve_kv_dtype(self.kv_cache_dtype)
         if self.draft_checkpoint is not None and self.parameters.speculation is None:
             raise ValueError("draft_checkpoint requires enabled speculation")
         if self.mtp_only and (self.draft_checkpoint is None
@@ -201,16 +247,109 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("minimum page capacity must be a positive integer")
         if self.snapshot_budget_bytes <= 0 or self.headroom_bytes < 0:
             raise ValueError("snapshot budget must be positive and headroom nonnegative")
+        if type(self.image_concurrency) is not int or not 0 <= self.image_concurrency <= self.max_active:
+            raise ValueError("Gemma 4 image concurrency must fit the active request capacity")
 
     @property
     def completion_token_capacity(self):
         return max((width for _, width in self.speculative_shapes), default=1)
 
 
+def _uses_prefill_dma(kind: str, tokens: int, *, width: int = 1) -> bool:
+    """Return True when a Gemma 4 graph routes its all-reduce through the single-host prefill DMA runtime."""
+    return tokens >= DMA_PREFILL_TOKENS and (
+        kind in ("prefill", "packed_prefill") or (kind == "mixed" and width == 1)
+    )
+
+
+def _graph_all_reduce_runtime(
+    *,
+    kind: str,
+    tokens: int,
+    collective,
+    prefill_collective,
+    width: int = 1,
+):
+    """Select the all-reduce runtime for a Gemma 4 graph from its kind, width, and token count."""
+    return prefill_collective if _uses_prefill_dma(kind, tokens, width=width) else collective
+
+
+def _collective_runtimes(
+    config: PreparationConfig,
+    group,
+    device,
+    *,
+    coordinator,
+    core_storage,
+    hidden: int,
+    local_vocab: int,
+    world_size: int,
+    sample_rows: int,
+):
+    """Allocate rank collectives, sizing single-host one-shot channels from actual callers."""
+    if group is None:
+        return None, None, None
+    decode_tokens = config.decode_tokens
+    tokens = max(config.prefill_chunk_size, decode_tokens, config.mixed_max_tokens)
+    if coordinator is not None and coordinator.spans_hosts:
+        gather_bytes = sample_rows * local_vocab * 2
+        runtime = create_roce_runtime(
+            group,
+            device,
+            max_tokens=decode_tokens,
+            pipe_tokens=tokens,
+            hidden_size=hidden,
+            gather_bytes=gather_bytes,
+            ring=config.roce_ring,
+            ring_open=config.roce_chain,
+            core_storage=core_storage,
+        )
+        return runtime, runtime, runtime
+    ipc = None if core_storage is None else core_storage.peer_storage
+    collective = create_all_reduce_runtime(
+        group,
+        device,
+        max_tokens=config.all_reduce_tokens,
+        hidden_size=hidden,
+        ipc=ipc,
+    )
+    dma_candidates = (
+        ("prefill", config.prefill_chunk_size, 1),
+        ("packed_prefill", config.packed_prefill_max_tokens, 1),
+        *(("mixed", mixed_token_capacity(b, w, p), w) for _, b, w, p in config.mixed_shapes),
+    )
+    dma_tokens = max(
+        (graph_tokens for kind, graph_tokens, width in dma_candidates if _uses_prefill_dma(kind, graph_tokens, width=width)),
+        default=0,
+    )
+    prefill_collective = (
+        create_dma_all_reduce_runtime(
+            group,
+            device,
+            max_tokens=dma_tokens,
+            hidden_size=hidden,
+            ipc=ipc,
+        )
+        if dma_tokens > 0
+        else collective
+    )
+    vocabulary_collective = create_all_gather_runtime(
+        group,
+        device,
+        max_rows=sample_rows,
+        columns=local_vocab * world_size,
+        ipc=ipc,
+    )
+    return collective, prefill_collective, vocabulary_collective
+
+
 @with_autotune_effort
 @torch.no_grad()
 def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_storage=None):
     from .recipe import RECIPE
+
+    if config.packed_prefill or config.mixed_prefill:
+        raise ValueError("Gemma 4 circular sliding-window KV does not support --packed-prefill or --mixed-prefill")
 
     snapshot = Path(snapshot).resolve()
     shard = TensorParallelShard(rank, 1 if config.devices is None else len(config.devices))
@@ -221,39 +360,60 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
     torch.cuda.set_device(device)
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
-    transient = contextlib.ExitStack()
-    if core_storage is not None:
-        transient.enter_context(core_storage.transient())
-    draft_checkpoint = config.draft_checkpoint
-    if draft_checkpoint is not None and not (Path(draft_checkpoint) / "config.json").is_file():
-        from huggingface_hub import snapshot_download
-        from .config import ASSISTANT_REPOSITORIES, ModelConfig
-
-        repo, rev = ASSISTANT_REPOSITORIES[ModelConfig.load(snapshot).hidden]
-        draft_checkpoint = snapshot_download(
-            repo,
-            revision=rev,
-            cache_dir=config.hub_cache,
-            allow_patterns=("config.json", "model.safetensors"),
+    draft_checkpoint = None
+    if config.draft_checkpoint is not None:
+        from hyperflare_recipes.components.draft_snapshot import (
+            SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+            resolve_draft_snapshot,
         )
-    weights = ModelWeights.load(
-        manifest,
-        device,
-        shard=shard,
-        progress=progress,
-        draft_checkpoint=draft_checkpoint,
-    )
+        from .config import ASSISTANT_REPOSITORIES, DRAFT_DIRECTORY, ModelConfig
+
+        if config.draft_source is not None:
+            repo, rev = config.draft_source
+        else:
+            repo, rev = ASSISTANT_REPOSITORIES[ModelConfig.load(snapshot).hidden]
+        draft_checkpoint = resolve_draft_snapshot(
+            config.draft_checkpoint,
+            repository=repo,
+            revision=rev,
+            rank=rank,
+            hosts=config.hosts,
+            allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+            allow_sharded=True,
+            local_subdir=snapshot / DRAFT_DIRECTORY,
+            expect_local_subdir=config.draft_is_embedded,
+        ).resolve()
+    transient_weights = transient_storage_context(core_storage)
+    with transient_weights:
+        weights = ModelWeights.load(
+            manifest,
+            device,
+            shard=shard,
+            progress=progress,
+            draft_checkpoint=draft_checkpoint,
+            language_model_only=config.language_model_only or config.image_concurrency == 0,
+        )
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
         release_page_cache(manifest.shard_paths)
+    if not (config.language_model_only or config.image_concurrency == 0) and weights.vision is None:
+        raise ValueError(
+            "Gemma 4 vision requires a checkpoint carrying the 27-layer 1152-dim standardized vision tower; "
+            "pass --language-model-only for text-only export"
+        )
+    if weights.vision is not None:
+        needed = VISION_FRONTEND["image_tokens"]["span"]["max_tokens"]
+        if config.prefill_chunk_size < needed:
+            raise ValueError(f"Gemma 4 images need a prefill chunk of at least {needed} tokens")
     drafting = weights.draft is not None
     release_unused()
     effective_context = min(config.context, weights.config.text["max_position_embeddings"])
     effective_context = (effective_context // PAGE_TOKENS) * PAGE_TOKENS
     if config.prefill_chunk_size > effective_context:
         raise ValueError("Gemma 4 prefill chunk size exceeds the checkpoint's max_position_embeddings")
-    layout = continuation_layout(weights.config, shard)
+    kv_dtype = config.kv_dtype
+    layout = continuation_layout(weights.config, shard, kv_dtype=kv_dtype)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if core_storage is None:
         snapshots = min(snapshots, 256)
@@ -268,7 +428,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
     # Development serving keeps this bounded cache; exported cores size KV from the serving host's memory.
     pages = max(prep_pages, config.minimum_pages)
     initial_pages = prep_pages if core_storage is not None else pages
-    bytes_per_page = page_bytes(weights.config, shard)
+    bytes_per_page = page_bytes(weights.config, shard, kv_dtype=kv_dtype)
     total_memory = minimum_across_ranks(torch.cuda.mem_get_info(device)[1], group)
     with phase(progress, "Allocate model state"):
         pool = ContinuationPool.for_model(
@@ -277,6 +437,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             initial_pages,
             device,
             shard=shard,
+            kv_dtype=kv_dtype,
             storage=core_storage,
             maximum_pages=max(pages, total_memory // bytes_per_page),
             maximum_rows=total_memory // layout.row_bytes,
@@ -290,60 +451,40 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         frame = torch.zeros(1, dtype=torch.int32, device=device)
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
+        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame, shard=shard)
         mixed_completions = (completion.private(), completion.private()) if config.mixed_shapes else None
         coordinator = CollectivePreparation(group) if group is not None else None
         ipc = None if core_storage is None else core_storage.peer_storage
-        collective = prefill_collective = vocabulary_collective = None
         local_vocab = weights.config.vocabulary_partition(shard)[2]
-        if coordinator is not None and coordinator.spans_hosts:
-            gather_bytes = sample_rows * local_vocab * 2
-            collective = prefill_collective = vocabulary_collective = create_roce_runtime(
-                group,
-                device,
-                max_tokens=decode_tokens,
-                pipe_tokens=tokens,
-                hidden_size=weights.config.hidden,
-                gather_bytes=gather_bytes,
-                ring=config.roce_ring,
-                ring_open=config.roce_chain,
-                core_storage=core_storage,
-            )
-        elif group is not None:
-            collective = create_all_reduce_runtime(
-                group, device, max_tokens=tokens, hidden_size=weights.config.hidden, ipc=ipc
-            )
-            prefill_collective = create_dma_all_reduce_runtime(
-                group,
-                device,
-                max_tokens=max(config.prefill_chunk_size, config.mixed_max_tokens),
-                hidden_size=weights.config.hidden,
-                ipc=ipc,
-            )
-            vocabulary_collective = create_all_gather_runtime(
-                group,
-                device,
-                max_rows=sample_rows,
-                columns=local_vocab * shard.world_size,
-                ipc=ipc,
-            )
+        collective, prefill_collective, vocabulary_collective = _collective_runtimes(
+            config,
+            group,
+            device,
+            coordinator=coordinator,
+            core_storage=core_storage,
+            hidden=weights.config.hidden,
+            local_vocab=local_vocab,
+            world_size=shard.world_size,
+            sample_rows=sample_rows,
+        )
         collectives = {
             "runtime": collective,
             "vocabulary_runtime": vocabulary_collective,
             "coordinator": coordinator,
         }
-        identity = hashlib.sha256(
-            json.dumps(
-                {
-                    "architecture": weights.config.architecture,
-                    "config": weights.config.text,
-                    "draft": weights.config.draft.text if drafting else None,
-                    "headers": [s.header_sha256 for s in manifest.shards],
-                    "world_size": shard.world_size,
-                    "contract": "gemma4.graph-inputs.v1",
-                },
-                sort_keys=True,
-            ).encode()
-        ).hexdigest()
+        identity_payload = {
+            "architecture": weights.config.architecture,
+            "config": weights.config.text,
+            "draft": weights.config.draft.text if drafting else None,
+            "vision": weights.vision is not None,
+            "headers": [s.header_sha256 for s in manifest.shards],
+            "world_size": shard.world_size,
+            "sliding_storage": "circular",
+            "contract": "gemma4.graph-inputs.v1",
+        }
+        if config.kv_cache_dtype != "fp8":
+            identity_payload["kv_cache_dtype"] = config.kv_cache_dtype
+        identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -378,6 +519,21 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             submission_sequence=sequence,
             **completion.buffers(),
         )
+        vision_state = vision_inputs = vision_prefill = vision_scratch_pool = vision_scratch = None
+        vision_owners = []
+        if weights.vision is not None:
+            vision_inputs = VisionInputs.allocate(device)
+            vision_prefill = PrefillVisionInputs.allocate(config.prefill_chunk_size, device)
+            vision_state = VisionState(
+                inputs,
+                vision_prefill,
+                requests,
+                image_token=VISION_FRONTEND["image_tokens"]["feature_token"],
+                features=FEATURES,
+                hidden=weights.config.hidden,
+                image_slots=config.image_concurrency,
+            )
+            buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
         speculation = None
         if drafting:
             speculation = SimpleNamespace(
@@ -421,6 +577,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         + (len(batch_sizes) if False in modes else 0)
         + len(config.speculative_shapes)
         + len(config.mixed_shapes)
+        + (len(PATCH_CAPACITIES) if weights.vision is not None else 0)
     )
     with phase(progress, "Construct graph catalog", total=count) as stage:
         def add(name, forward, kind, rows, tokens_count, fields, *, enabled=False, packed=0, prefill=0):
@@ -438,6 +595,56 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                 packed_token_capacity=packed,
             )
             stage.update(advance=1)
+
+        if weights.vision is not None:
+            from transformers.models.gemma4.configuration_gemma4 import (
+                Gemma4TextConfig,
+                Gemma4VisionConfig,
+            )
+            from transformers.models.gemma4.modeling_gemma4 import (
+                Gemma4MultimodalEmbedder,
+                Gemma4VisionModel,
+            )
+
+            vision_scratch_pool = nullcontext() if core_storage is None else core_storage.scratch_pool()
+            with vision_scratch_pool:
+                vision_scratch = VisionScratch.allocate(max(PATCH_CAPACITIES), device, text_hidden=weights.config.hidden)
+            vision_config = Gemma4VisionConfig.from_dict(weights.config.vision_config)
+            text_config = Gemma4TextConfig.from_dict(weights.config.text)
+            for capacity in reversed(PATCH_CAPACITIES):
+                name = f"vision{capacity}"
+                template_scratch = vision_scratch.rows(capacity)
+                with vision_scratch_pool:
+                    template_metadata = VisionMetadata.allocate(capacity, device)
+                with torch.device("meta"):
+                    module = Gemma4VisionModel(vision_config)
+                    embed = Gemma4MultimodalEmbedder(vision_config, text_config)
+                module.eval().requires_grad_(False)
+                embed.eval().requires_grad_(False)
+                encoder = PreparedVision(
+                    module,
+                    embed,
+                    template_scratch,
+                    template_metadata,
+                    weights.vision,
+                    session=session,
+                    name=name,
+                    workspace=arena,
+                ).functional(session=session)
+                del template_scratch, template_metadata
+                forward = PreparedVisionGeneration(
+                    encoder, vision_inputs, vision_state, completion, frame, sequence
+                )
+                add(
+                    name,
+                    forward,
+                    "vision",
+                    1,
+                    capacity,
+                    (*vision_inputs.buffers(), "vision_feature_slot"),
+                    enabled=None,
+                )
+                vision_owners.extend((encoder, forward))
 
         forward_inputs = non_mixed_forward_inputs(inputs)
         mixed_inputs = mixed_forward_inputs(inputs)
@@ -460,7 +667,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                             pool,
                             mode=mode,
                             scoring=scoring if graph_kind == "scored_prefill" else None,
-                            runtime=prefill_collective if mode == "prefill" and capacity >= 1024 else collective,
+                            runtime=_graph_all_reduce_runtime(kind=mode, tokens=capacity, collective=collective, prefill_collective=prefill_collective),
                             vocabulary_runtime=vocabulary_collective,
                             coordinator=coordinator,
                             session=session,
@@ -468,8 +675,19 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                             workspace=arena,
                             examples=examples,
                             sample=sample,
+                            vision=vision_state,
                         )
-                        batch = PreparedBatch(inputs, requests, m, mode=mode, shard=weights.shard, pool=pool)
+                        batch = PreparedBatch(
+                            inputs,
+                            requests,
+                            m,
+                            mode=mode,
+                            shard=weights.shard,
+                            pool=pool,
+                            validate_prefill=vision_state.validate_prefill
+                            if vision_state is not None and mode == "prefill"
+                            else None,
+                        )
                         forward = PreparedGeneration(
                             decoder,
                             batch,
@@ -485,13 +703,18 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                             sample=sample,
                             absorb_context=enabled,
                         )
+                        fields = (
+                            (*forward_inputs, "vision_token_indices", "vision_feature_slot")
+                            if mode == "prefill" and vision_state is not None
+                            else forward_inputs
+                        )
                         add(
                             name,
                             forward,
                             graph_kind,
                             rows,
                             capacity if mode == "prefill" else 1,
-                            forward_inputs,
+                            fields,
                             enabled=enabled,
                         )
             for batch_rows, req_tokens, packed_tokens in config.packed_prefill_shapes:
@@ -519,7 +742,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                     pool,
                     mode="prefill",
                     scoring=None,
-                    runtime=prefill_collective if packed_tokens >= 1024 else collective,
+                    runtime=_graph_all_reduce_runtime(kind="packed_prefill", tokens=packed_tokens, collective=collective, prefill_collective=prefill_collective),
                     vocabulary_runtime=vocabulary_collective,
                     coordinator=coordinator,
                     session=session,
@@ -595,7 +818,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                     pool,
                     mode="extend",
                     scoring=None,
-                    runtime=prefill_collective if mixed_tokens >= 1024 else collective,
+                    runtime=_graph_all_reduce_runtime(kind="mixed", tokens=mixed_tokens, width=1, collective=collective, prefill_collective=prefill_collective),
                     vocabulary_runtime=vocabulary_collective,
                     coordinator=coordinator,
                     session=session,
@@ -699,12 +922,16 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
     del m, scratch
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+    transient_tune = transient_storage_context(core_storage)
+    with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     examples.clear()
     if speculation is not None:
         del speculation.examples
     del examples
+    vision_scratch = None
+    if core_storage is not None and vision_scratch_pool is not None:
+        vision_scratch_pool.retire()
     arena.release_preparation()
     stream = torch.cuda.Stream(device=device)
     graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
@@ -731,7 +958,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         retain_graphs=config.retain_graphs,
         materialize=materialize,
         warmup_storage=core_storage,
-        compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "mixed", "init", "restore", "snapshot"),
+        compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "mixed", "init", "restore", "snapshot", "vision"),
     )
     session.freeze()
     pool.clear_for_preparation()
@@ -740,10 +967,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
     if group is not None:
         torch.distributed.barrier(group=group)
     assets = {
-        "tokenizer": {
-            "path": str(snapshot / "tokenizer.json"),
-            "sha256": hashlib.sha256((snapshot / "tokenizer.json").read_bytes()).hexdigest(),
-        },
+        "tokenizer": verified_file_asset(snapshot / "tokenizer.json"),
         "chat_template": chat_template_asset(weights.config.hidden, cache_dir=config.hub_cache),
     }
     raw_eos = []
@@ -774,11 +998,23 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         state_rows=state_rows,
         snapshots=snapshots,
         page_tokens=PAGE_TOKENS,
-        frontend=prepare_frontend(snapshot, eos_token_ids=eos_ids),
+        frontend=prepare_frontend(
+            snapshot,
+            eos_token_ids=eos_ids,
+            image_spec=gemma4_image_spec(snapshot) if vision_state is not None else None,
+        ),
         sampling_defaults=RECIPE.sampling_defaults.as_dict(),
         assets=assets,
         model_contract=prepare_contract(
-            signatures, buffers, pool, vocabulary=vocabulary, world_size=shard.world_size, mtp=drafting
+            signatures,
+            buffers,
+            pool,
+            vocabulary=vocabulary,
+            world_size=shard.world_size,
+            mtp=drafting,
+            vision=vision_state is not None,
+            image_slots=config.image_concurrency,
+            config=weights.config,
         ),
     )
     if drafting:
@@ -805,6 +1041,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         page_bytes=bytes_per_page,
         page_tokens=PAGE_TOKENS,
         kv_bytes=pages * bytes_per_page,
+        kv_dtype="bfloat16" if kv_dtype == torch.bfloat16 else "float8_e4m3fn",
         completion_output_bytes=completion.nbytes,
         operator_scratch_bytes=arena.nbytes,
         graphs=len(graphs),
@@ -829,20 +1066,29 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             seen_ids.add(id(res))
             close_resources.append(res)
     return PreparedModel(
-        rebuild_weights=declare_weights(weights, components=('embedding', 'norm', 'head', 'ple', 'draft'),
-            aliases=(('weights.head', 'weights.embedding'),) if weights.head is weights.embedding else ()),
+        rebuild_weights=declare_weights(
+            weights,
+            components=("embedding", "norm", "head", "ple", "draft", "vision"),
+            aliases=(("weights.head", "weights.embedding"),) if weights.head is weights.embedding else (),
+        ),
         device=device_id,
         graphs=graphs,
         buffers=buffers,
         signatures=signatures,
         max_active=config.max_active,
+        grammar_delivery=grammar_delivery,
         session=session,
         server_config=server_config,
         memory_report=memory,
         close_resources=tuple(close_resources),
         export_zero_ranges=(
             *(() if scoring is None else scoring.zero_ranges()),
-            *storage_ranges([arena.tensor]),
+            *storage_ranges([
+                arena.tensor,
+                *(() if vision_state is None else (
+                    vision_state.arena, vision_state.generation, vision_state.count
+                )),
+            ]),
             *completion.zero_ranges(),
         ),
         resources=(
@@ -864,6 +1110,11 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             prefill_collective,
             vocabulary_collective,
             speculation,
+            vision_state,
+            vision_inputs,
+            vision_prefill,
+            vision_owners,
+            vision_scratch_pool,
         ),
     )
 

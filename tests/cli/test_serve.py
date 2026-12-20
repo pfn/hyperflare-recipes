@@ -67,7 +67,7 @@ def host(monkeypatch, tmp_path):
     from ignition.preparation import module_images, core_storage, model_core
 
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setenv("COLUMNS", "240")
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     gpus = tuple(planning.Gpu(index, "NVIDIA RTX PRO 6000 Blackwell", f"GPU-{index:04d}", 96 * GIB, FREE, (12, 0))
                  for index in range(2))
@@ -208,6 +208,7 @@ def test_export_server_options_match_core_contract(tmp_path, budget):
     ("deepseek-v4.1-flash", "DeepSeek-V4.1-Flash"),
     ("deepseek-v4-flash", "DeepSeek-V4-Flash-Vision-Exp"),
     ("mimo-v2.6-pro-mopd", "MiMo-V2.6-Pro-MOPD"),
+    ("mimo-v2.6-flash-mopd", "MiMo-V2.6-Flash-MOPD"),
     ("mimo-v2.6-flash-rl", "MiMo-V2.6-Flash-RL"),
     ("kimi-k3-mxfp4-csf", "Kimi-K3"),
     ("kimi-k3", "Kimi-K3"),
@@ -521,6 +522,7 @@ def test_environment_selects_gpus_by_uuid_and_places_caches(monkeypatch, tmp_pat
 @pytest.mark.parametrize("inherited_cuda", (None, "/system/cuda"))
 def test_environment_leaves_pip_cuda_toolchain_selection_to_cutile(monkeypatch, tmp_path, configured, inherited_cuda):
     monkeypatch.setattr(environment.runtime_patches, "apply", lambda: ())
+    monkeypatch.setattr(environment, "_DEFAULT_LINUX_CUDA", tmp_path / "missing-cuda")
     package = tmp_path / "site-packages" / "nvidia"
     compiler = package / "cu13" / "bin" / "nvcc"
     compiler.parent.mkdir(parents=True)
@@ -606,14 +608,14 @@ def test_multihost_export_dispatches_with_configured_cache(host, tmp_path, monke
     entry = cache / 'models' / 'qwen38' / 'gb202-tp2-test'
     calls = []
 
-    def export_hosts(args):
-        calls.append((args.ranks, args.rendezvous, _OPTIONS.get().cache))
+    def export_hosts(args, *, destination=None):
+        calls.append((args.ranks, args.rendezvous, _OPTIONS.get().cache, destination))
         return 0, types.SimpleNamespace(entry_path=entry)
 
     monkeypatch.setattr(serve, '_export_hosts', export_hosts)
     assert main(['export', 'qwen3.8-flash', '--ranks', '2', '--rendezvous', '127.0.0.1:29630',
                  '--config', str(config)]) == 0
-    assert calls == [(2, '127.0.0.1:29630', cache)]
+    assert calls == [(2, '127.0.0.1:29630', cache, None)]
     assert f'Exported cache entry: {entry}' in capsys.readouterr().out
     assert _OPTIONS.get() is None
 
@@ -707,13 +709,16 @@ def test_reuse_weights_passes_cached_metadata_through_export(host, monkeypatch, 
     from ignition.preparation.core_snapshot import _OPTIONS
 
     source = {'envelope': [1, 2, 3], 'publishers': []}
+    handle = types.SimpleNamespace(metadata=lambda: json.dumps(source))
     requests = []
+    seen_sources = []
 
     def reuse(cache, model, profiles):
         requests.append((cache, model, json.loads(profiles)))
-        return types.SimpleNamespace(metadata=lambda: json.dumps(source))
+        return handle
 
-    def prepare(args):
+    def prepare(args, *, weight_source=None):
+        seen_sources.append(weight_source)
         settings = _OPTIONS.get()
         assert settings.no_weights and settings.reuse_weights == source
         return 0, types.SimpleNamespace(entry_path=tmp_path / 'entry')
@@ -722,6 +727,7 @@ def test_reuse_weights_passes_cached_metadata_through_export(host, monkeypatch, 
     monkeypatch.setattr(serve, '_prepare', prepare)
     assert main(['export', 'qwen3.8-flash', '--reuse-weights']) == 0
     assert requests[0][1] == resolve('qwen3.8-flash').model_id
+    assert seen_sources in ([handle], [None])
     assert _OPTIONS.get() is None
 
 

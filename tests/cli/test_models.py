@@ -13,6 +13,7 @@ import pytest
 
 from ignition.errors import FetchError, UsageError
 from hyperflare_recipes.recipes import aliases, recipes, resolve
+from hyperflare_recipes.recipes.gemma4.recipe import RECIPE as GEMMA4
 
 ROOT = Path(__file__).resolve().parents[2]
 HUB = Path.home() / ".cache/huggingface/hub"
@@ -21,7 +22,7 @@ HUB = Path.home() / ".cache/huggingface/hub"
 def test_declarations_import_without_model_dependencies():
     result = subprocess.run(
         [sys.executable, "-c", "import sys; from hyperflare_recipes.recipes import aliases; from ignition import planning;"
-         " import ignition.cli.preparation; assert aliases() == ('qwen3.8-flash', 'qwen3.8-27b', 'qwen3.8-27b-qad', 'glm-5.3-flash', 'glm-5.3-flash-nvfp4', 'deepseek-v4.1-flash', 'deepseek-v4-flash', 'mimo-v2.6-pro-mopd', 'mimo-v2.6-flash-rl', 'kimi-k3-mxfp4-csf', 'kimi-k3', 'kimi-k3-dspark', 'kimi-k3.1-pro', 'step5-preview-nvfp4', 'nemotron-bolt-24gb', 'nemotron-3.5-super-vl-nvfp4', 'minimax-m3-1-flash', 'gemma-4-e2b', 'gemma-4-e4b', 'gemma-4-12b', 'gemma-4-26b-a4b', 'gemma-4-31b', 'gemma-4-e4b-nvfp4', 'gemma-4-12b-nvfp4', 'gemma-4-26b-a4b-nvfp4', 'gemma-4-31b-nvfp4', 'muse-spark-open-nvfp4', 'inkling-2-mini', 'tml-d24-varloop-research', 'inkling-2-small-nvfp4', 'inkling-2-small-parallax', 'ergo', 'ergo-mxfp8', 'qwen4-35b-a3b', 'muse-glimmer-30b-w4a4');"
+         " import ignition.cli.preparation; assert aliases() == ('qwen3.8-flash', 'qwen3.8-27b', 'qwen3.8-27b-qad', 'glm-5.3-flash', 'glm-5.3-flash-nvfp4', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash-1214', 'deepseek-v4-flash', 'mimo-v2.6-pro-mopd', 'mimo-v2.6-flash-mopd', 'mimo-v2.6-flash-rl', 'kimi-k3-mxfp4-csf', 'kimi-k3', 'kimi-k3-dspark', 'kimi-k3.1-pro', 'step5-preview-nvfp4', 'nemotron-bolt-24gb', 'nemotron-3.5-super-vl-nvfp4', 'minimax-m3-1-flash', 'gemma-4-e2b', 'gemma-4-e4b', 'gemma-4-12b', 'gemma-4-26b-a4b', 'gemma-4-31b', 'gemma-4-e4b-nvfp4', 'gemma-4-12b-nvfp4', 'gemma-4-26b-a4b-nvfp4', 'gemma-4-31b-nvfp4', 'muse-spark-open-nvfp4', 'inkling-2-mini', 'tml-d24-varloop-research', 'inkling-2-small-nvfp4', 'inkling-2-small-parallax', 'ergo', 'ergo-mxfp8', 'qwen4-35b-a3b', 'ergo-parallax', 'nemochonk-nano', 'mistral5', 'qwen3.5-4b', 'qwen3.5-9b', 'qwen3.5-0.8b', 'muse-glimmer-30b-w4a4');"
          " assert not {'torch', 'transformers', 'flare_heliopause'} & set(sys.modules)"],
         cwd=ROOT, check=False, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
@@ -68,6 +69,22 @@ def test_a_directory_is_served_by_the_recipe_for_its_architecture(tmp_path):
     assert local.checkpoint.device_bytes == round(qualified.device_bytes / 2)
     write_checkpoint(tmp_path / "other", "Glm5NextForConditionalGeneration", qualified.stored_bytes)
     assert resolve(str(tmp_path / "other")).checkpoint.revision != local.checkpoint.revision
+
+
+def test_gemma4_resolution_rejects_custom_modeling_overrides(tmp_path):
+    qualified = resolve("gemma-4-31b").checkpoint
+    ordinary = tmp_path / "ordinary"
+    write_checkpoint(ordinary, qualified.architecture, qualified.stored_bytes)
+    assert resolve(str(ordinary)).recipe is GEMMA4
+
+    bison = tmp_path / "bison"
+    write_checkpoint(bison, qualified.architecture, qualified.stored_bytes)
+    config_path = bison / "config.json"
+    raw = json.loads(config_path.read_text())
+    raw["baseten_modeling_overrides"] = {"readout": "slot_lm", "n_slots": 256}
+    config_path.write_text(json.dumps(raw))
+    with pytest.raises(UsageError, match="baseten_modeling_overrides"):
+        resolve(str(bison))
 
 
 @pytest.fixture
@@ -153,9 +170,11 @@ def test_cached_requires_the_index_and_every_tensor_file(tmp_path):
     (snapshot / "model.safetensors.index.json").write_text(json.dumps({
         "metadata": {"total_size": model.checkpoint.stored_bytes},
         "weight_map": {"a": "tensors/one.safetensors", "b": "tensors/two.safetensors"}}))
-    (snapshot / "tensors/one.safetensors").touch()
+    (snapshot / "tensors/one.safetensors").write_bytes(b"shard")
     assert not model.cached(tmp_path)
     (snapshot / "tensors/two.safetensors").touch()
+    assert not model.cached(tmp_path)
+    (snapshot / "tensors/two.safetensors").write_bytes(b"shard")
     assert model.cached(tmp_path)
     model.verify(tmp_path)
 
@@ -166,7 +185,7 @@ def cache_checkpoint(snapshot, checkpoint):
         "metadata": {"total_size": checkpoint.stored_bytes},
         "weight_map": {"a": "one.safetensors", "b": "two.safetensors"}}))
     for name in ("one.safetensors", "two.safetensors"):
-        (snapshot / name).touch()
+        (snapshot / name).write_bytes(b"shard")
 
 
 @pytest.mark.parametrize("exact_state", ["absent", "partial", "complete"])
@@ -236,7 +255,7 @@ def test_named_checkpoint_allows_different_export_size(tmp_path):
 def test_local_export_requires_valid_size(tmp_path, size):
     (tmp_path / "config.json").write_text(json.dumps({"architectures": ["Qwen4ExpForConditionalGeneration"]}))
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"metadata": {"total_size": size}}))
-    with pytest.raises(UsageError, match="invalid safetensors total_size"):
+    with pytest.raises(UsageError, match="index total_size is invalid"):
         resolve(str(tmp_path)).verify(HUB)
 
 

@@ -3,27 +3,30 @@
 
 """Paged attention, complete continuation rows and Inkling 2 frontend bindings."""
 
+from functools import partial
 import math
 
+from hyperflare_recipes.components.paged_state import validate_kv_cache_dtype
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 from .frontend import frontend
 from .pool import PAGE_TOKENS
 
 
-def checkpoint_encoding(name, dtype, shape):
+def checkpoint_encoding(name, dtype, shape, *, kv_cache_dtype: str = "fp8"):
     """Lossless KV codec encoding for one contiguous Inkling 2 checkpoint field."""
+    kv_cache_dtype = validate_kv_cache_dtype(kv_cache_dtype)
     base = name.removeprefix('cache.')
     dtype_name = str(dtype)
     dims = tuple(shape)
-    if dtype_name == 'torch.uint8':
-        if base.startswith('draft') and base.endswith(('.key', '.value')) and math.prod(dims) > 0 and math.prod(dims) % 2 == 0:
-            return c.CodecEncoding.BFLOAT16
-        if base.startswith('layer') and base.endswith(('.key', '.value')) and dims == (PAGE_TOKENS * 512,):
+    if dtype_name == 'torch.uint8' and base.startswith('layer') and kv_cache_dtype == 'nvfp4':
+        return c.CodecEncoding.BYTES
+    if base.startswith(('layer', 'draft')) and base.endswith(('.key', '.value')):
+        if dtype_name == 'torch.uint8' and dims == (PAGE_TOKENS * 512,):
             return c.CodecEncoding.FP8_PAGE_512
-    if (dtype_name == 'torch.float8_e4m3fn' and base.startswith('layer') and base.endswith(('.key', '.value'))
-            and len(dims) >= 2 and dims[0] > 0 and dims[0] % 64 == 0 and math.prod(dims[1:]) == 512):
-        return c.CodecEncoding.FP8_PAGE_512
+        if (dtype_name == 'torch.float8_e4m3fn' and len(dims) >= 2 and dims[0] > 0
+                and dims[0] % 64 == 0 and math.prod(dims[1:]) == 512):
+            return c.CodecEncoding.FP8_PAGE_512
     return c.default_field_encoding(name, dtype, shape)
 
 
@@ -37,9 +40,13 @@ def prepare(signatures, buffers, pool, *, vocabulary, image_slots=4, vision=True
     regions = [dict(kind=p.CONTINUATION_STATE, storage=continuation, tokens_per_record=1, window_tokens=0)]
     regions.extend(c.history_region(buffers, f'cache.{name}', tensor, p.PAGED_KEY_VALUE)
                    for name, tensor in pool.pages.items())
+    kv_cache_dtype = getattr(pool, 'kv_cache_dtype', 'fp8')
     return c.model_contract(vocabulary=vocabulary, page_tokens=PAGE_TOKENS,
         page_tables=[dict(buffer='page_tables', page_offset=0)],
-        codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=checkpoint_encoding),
+        codec_layout=c.codec_layout(
+            pool, regions, buffers,
+            field_encoding=partial(checkpoint_encoding, kv_cache_dtype=kv_cache_dtype),
+        ),
         regions=regions,
         graphs=c.graph_contracts(signatures, inputs, continuation=continuation,
             pending=c.state_view('request_pending_token', 8), cursor=cursor),

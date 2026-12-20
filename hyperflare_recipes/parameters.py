@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar
 
@@ -17,6 +18,14 @@ from ignition.parameters import (
     ParameterScope,
     param,
 )
+
+
+def mxfp8_packed_bytes(rows: int, cols: int) -> int:
+    """Device bytes for one packed MXFP8 linear weight (E4M3 values plus row-major and MMA-swizzled UE8M0 scales)."""
+    if rows <= 0 or cols <= 0 or rows % 128 != 0 or cols % 128 != 0:
+        raise ValueError("packed MXFP8 linear weights require positive 128-aligned dimensions")
+    values = rows * cols
+    return values + 2 * (values // 32)
 
 
 @dataclass(frozen=True)
@@ -225,10 +234,11 @@ def _compression_help_extra(group: ExpertScaleCompressionParameters, context: Pa
     checkpoint = context.checkpoint
     if checkpoint is None or not checkpoint.scale_compressed_device_bytes:
         return None
+    native_total = checkpoint.device_bytes + checkpoint.expansion_bytes
     notes = []
     for encoding, compressed in checkpoint.scale_compressed_device_bytes.items():
-        if checkpoint.device_bytes > 0 and compressed < checkpoint.device_bytes:
-            saving = 100 * (1 - compressed / checkpoint.device_bytes)
+        if native_total > 0 and compressed < checkpoint.device_bytes:
+            saving = 100 * (checkpoint.device_bytes - compressed) / native_total
             notes.append(f"MODE {encoding}: estimated {saving:.0f}% less resident weight storage; actual savings vary")
         else:
             notes.append(f"MODE: {encoding} (with no MODE selects {encoding}; native disables)")
@@ -256,19 +266,58 @@ class ExpertScaleCompressionParameters(ParameterGroup):
         help_extra=_compression_help_extra,
         status_label=lambda v: f"expert scales {v or 'native'}",
     )
+    # Non-param capability marker: True only for recipe-level defaults that fall back to
+    # native when a checkpoint declares no compressed-scale encoding (e.g. EXL3) or when
+    # offload/shared slabs bypass scale compression.
+    implicit_default: bool = False
+
+    def is_implicit_default(self, context: ParameterContext) -> bool:
+        return self.implicit_default and "--expert-scale-compression" not in context.explicit_flags
+
+    def effective_encoding(self, context: ParameterContext) -> str | None:
+        if self.encoding is None:
+            return None
+        if self.is_implicit_default(context):
+            if not _has_scale_compression(self, context):
+                return None
+            offload = getattr(context.root, "tiered_moe_offload", None)
+            if offload is not None and getattr(offload, "uses_shared_extents", False):
+                return None
+        return self.encoding
+
+    def resolve(self, args: Any, configuration: Any, alias: str,
+                context: ParameterContext) -> ExpertScaleCompressionParameters:
+        resolved = super().resolve(args, configuration, alias, context)
+        if "--expert-scale-compression" in context.explicit_flags:
+            # When enabled_fn is False (e.g. EXL3 replacement parsed against a stock alias),
+            # super().resolve() skips _resolve_fields; honor the explicit CLI value directly
+            # so --expert-scale-compression native resolves to None while explicit csf still
+            # reaches validate() and raises UsageError.
+            raw = getattr(args, "expert_scale_compression", None)
+            if raw == "native":
+                return replace(resolved, encoding=None, implicit_default=False)
+            if raw is not None:
+                return replace(resolved, encoding=raw, implicit_default=False)
+            return replace(resolved, implicit_default=False) if resolved.implicit_default else resolved
+        if (resolved.encoding is not None and resolved.is_implicit_default(context)
+                and not _has_scale_compression(resolved, context)):
+            return replace(resolved, encoding=None, implicit_default=False)
+        return resolved
 
     def validate(self, context: ParameterContext) -> None:
-        if self.encoding is not None:
+        encoding = self.effective_encoding(context)
+        if encoding is not None:
             checkpoint = context.checkpoint
-            if checkpoint is not None and self.encoding not in checkpoint.scale_compressed_device_bytes:
+            if checkpoint is not None and encoding not in checkpoint.scale_compressed_device_bytes:
                 raise UsageError(
-                    f"--expert-scale-compression {self.encoding}: {context.alias} does not prepare this scale encoding"
+                    f"--expert-scale-compression {encoding}: {context.alias} does not prepare this scale encoding"
                 )
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
-        if self.encoding is None or context.recipe is None or context.checkpoint is None or context.world_size is None:
+        encoding = self.effective_encoding(context)
+        if encoding is None or context.recipe is None or context.checkpoint is None or context.world_size is None:
             return weights_bytes
-        compressed_device = context.checkpoint.scale_compressed_device_bytes[self.encoding]
+        compressed_device = context.checkpoint.scale_compressed_device_bytes[encoding]
         spec = None if context.root is None else context.root.speculation
         return context.recipe.base_weights_bytes(
             context.checkpoint, context.world_size, spec, device_bytes=compressed_device,
@@ -288,7 +337,7 @@ class ExpertScaleCompressionParameters(ParameterGroup):
 
 @dataclass(frozen=True)
 class OnlineMXFP8Parameters(ParameterGroup):
-    """On-load conversion of eligible BF16 projections to MXFP8."""
+    """On-load conversion of eligible BF16 projections to MXFP8 or Q8_0."""
 
     default_group: ClassVar[str | None] = "advanced options"
 
@@ -299,7 +348,7 @@ class OnlineMXFP8Parameters(ParameterGroup):
         dict_key="online_mxfp8",
         scope=ParameterScope.TARGET_WEIGHT,
         default_label="checkpoint precision",
-        help="store the recipe's eligible BF16 projections as MXFP8 while loading",
+        help="store the recipe's eligible BF16 projections as MXFP8 (or another scope-selected format) while loading",
     )
     scope: str | None = param(
         None,
@@ -310,7 +359,7 @@ class OnlineMXFP8Parameters(ParameterGroup):
         manifest_key="online_mxfp8_scope",
         dict_key="online_mxfp8_scope",
         scope=ParameterScope.TARGET_WEIGHT,
-        help="select the recipe's online MXFP8 conversion group",
+        help="select the recipe's online conversion group",
     )
     default_scope: str = "all"
     supported_scopes: tuple[str, ...] = ("all",)
@@ -451,7 +500,7 @@ class DraftQuantizationParameters(ParameterGroup):
         scope=ParameterScope.DRAFT_WEIGHT,
         requires_speculation=True,
         default_label="checkpoint precision",
-        help="prepare eligible DFlash2 or DFly2 draft-body projections as MXFP8 independently of"
+        help="prepare eligible draft-body projections in a quantized format independently of"
              " target and proposal-head precision",
     )
     markov_head_quantization: str | None = param(
@@ -573,9 +622,11 @@ class TieredMoeOffloadParameters(ParameterGroup):
         dict_key="offload_predictor",
         scope=ParameterScope.DEPLOYMENT,
         default_label="auto",
-        help="lookahead predictor for tiered MoE offload: auto (use published or provided learned predictor, "
-             "else demand-only), learned (ShadowRecurDepthAttn + Embed-Reshaper), direct (zero-parameter router "
-             "projection), or none (demand-only)",
+        help="lookahead predictor for tiered MoE offload: auto (use recipe default — learned predictor on TP=1 "
+             "when published or provided, or demand-only with published knapsack placement on multi-GPU TrellisMX "
+             "recipes that opt in via default_multi_gpu_predictor='none'), learned (ShadowRecurDepthAttn + "
+             "Embed-Reshaper), direct (zero-parameter router projection), or none (demand-only, no network fetch "
+             "unless --offload-predictor-weights is passed)",
     )
     predictor_weights: str | None = param(
         None,
@@ -599,11 +650,71 @@ class TieredMoeOffloadParameters(ParameterGroup):
         scope=ParameterScope.NONE,
         help="directory for packed 4 KiB-aligned external expert extent segments (reused across exports when matching)",
     )
+    offload_max_concurrency: str | None = param(
+        None,
+        flag="--offload-max-concurrency",
+        metavar="N|TP:N,...",
+        value_type=str,
+        manifest_key="offload_max_concurrency",
+        dict_key="offload_max_concurrency",
+        scope=ParameterScope.NONE,
+        default_label="4 (clamped offload default)",
+        help="maximum simultaneously active requests for tiered MoE offload (-pool) deployments "
+             "(single integer N or per-TP schedule TP:N,... for unified --tp export; default: 4)",
+    )
     offloaded_expert_bytes: int = 0
     default_predictor_model: str | None = None
+    default_multi_gpu_predictor: str | None = None
     default_max_concurrency: int = 4
     default_draft_tokens: int = 5
     default_speculative_token_capacity: int = 8
+    auto_extents_dir: bool = False
+    unified_offload_child: bool = False
+    unified_offload_max_concurrency: int | None = None
+    SUPPORTED_GPU_CAPABILITIES: ClassVar[tuple[tuple[int, int], ...]] = ((12, 0), (12, 1))
+
+    @property
+    def _has_user_extents_dir(self) -> bool:
+        """True when ``extents_dir`` was explicitly supplied by the user rather than auto-staged."""
+        return self.extents_dir is not None and not self.auto_extents_dir
+
+    @classmethod
+    def supports_gpus(cls, gpus) -> bool:
+        """True when at least one GPU is present and every GPU is SM120 or SM121."""
+        return bool(gpus) and all(gpu.capability in cls.SUPPORTED_GPU_CAPABILITIES for gpu in gpus)
+
+    def resolve_extents_dir(
+        self, context: ParameterContext, *, kernel_cache, staging_dir=None,
+    ) -> str:
+        """Resolve the shared 4 KiB-aligned routed-expert extents directory for export."""
+        import hashlib
+        from pathlib import Path
+
+        if self.extents_dir is not None:
+            return self.extents_dir
+        if staging_dir is not None:
+            return str(Path(staging_dir) / "tiered-moe-extents")
+        model_tag = context.recipe.name if context.recipe is not None else "model"
+        parts = [model_tag]
+        checkpoint = context.checkpoint
+        if checkpoint is not None:
+            key = hashlib.sha256(
+                f"{checkpoint.alias}\0{checkpoint.repository}\0{checkpoint.revision}".encode()
+            ).hexdigest()[:16]
+            parts.append(key)
+        lcm_shards = getattr(context, "lcm_shards", None)
+        if lcm_shards is not None:
+            parts.append(f"lcm{lcm_shards}")
+        elif context.world_size is not None:
+            parts.append(f"tp{context.world_size}")
+        return str(Path(kernel_cache) / "tiered-moe-extents" / "-".join(parts))
+
+    def __post_init__(self) -> None:
+        if self.default_multi_gpu_predictor not in (None, "learned", "direct", "none"):
+            raise ValueError(
+                "default_multi_gpu_predictor must be one of None, 'learned', 'direct', or 'none', "
+                f"got {self.default_multi_gpu_predictor!r}"
+            )
 
     @property
     def uses_shared_extents(self) -> bool:
@@ -611,7 +722,18 @@ class TieredMoeOffloadParameters(ParameterGroup):
         return self.enabled or self.extents_dir is not None
 
     def adjust_resolved(self, root: Any, context: ParameterContext) -> Any:
-        """Apply leaner concurrency and speculative defaults to offload deployments when omitted."""
+        """Apply offload/shared-slab defaults when omitted on resolved deployment parameters."""
+        if self.uses_shared_extents:
+            scale_group = getattr(root, "expert_scale_compression", None)
+            if (
+                isinstance(scale_group, ExpertScaleCompressionParameters)
+                and scale_group.encoding is not None
+                and scale_group.is_implicit_default(context)
+            ):
+                root = replace(
+                    root,
+                    expert_scale_compression=ExpertScaleCompressionParameters(encoding=None),
+                )
         if not self.enabled:
             return root
         if not self.offload_only and context.command == "export":
@@ -619,39 +741,114 @@ class TieredMoeOffloadParameters(ParameterGroup):
         explicit = context.explicit_flags
         updates: dict[str, Any] = {}
         max_concurrency = root.max_concurrency
-        if "--max-concurrency" not in explicit and max_concurrency > self.default_max_concurrency:
+        clamp_vision = False
+        if self.unified_offload_child:
+            target_mc = (
+                self.unified_offload_max_concurrency
+                if self.unified_offload_max_concurrency is not None
+                else min(max_concurrency, self.default_max_concurrency)
+            )
+            if target_mc != max_concurrency:
+                max_concurrency = target_mc
+                updates["max_concurrency"] = max_concurrency
+                clamp_vision = True
+            if hasattr(root, "tiered_moe_offload"):
+                updates["tiered_moe_offload"] = replace(
+                    self,
+                    unified_offload_child=False,
+                    unified_offload_max_concurrency=None,
+                )
+        elif self.offload_max_concurrency is not None:
+            # Leave conflicting or non-export per-TP combinations untouched so validate() emits the canonical error.
+            if "--max-concurrency" not in explicit:
+                from ignition.parameters import parse_tp_int_schedule, resolve_tp_int_value
+
+                parsed_offload_mc = parse_tp_int_schedule(
+                    self.offload_max_concurrency,
+                    flag="--offload-max-concurrency",
+                    min_value=1,
+                    max_value=getattr(root, "max_concurrency_limit", None),
+                )
+                if not (
+                    isinstance(parsed_offload_mc, dict)
+                    and (self.offload_only or (context.command is not None and context.command != "export"))
+                ):
+                    tp_sizes = tuple(getattr(context, "tp_sizes", ()))
+                    default_offload_mc = min(max_concurrency, self.default_max_concurrency)
+                    resolved_mc, resolved_explicit = resolve_tp_int_value(
+                        parsed_offload_mc,
+                        tp=context.world_size,
+                        tp_sizes=tp_sizes,
+                        default=default_offload_mc,
+                        flag="--offload-max-concurrency",
+                    )
+                    if resolved_explicit or max_concurrency > self.default_max_concurrency:
+                        max_concurrency = resolved_mc
+                        updates["max_concurrency"] = max_concurrency
+                        clamp_vision = not resolved_explicit
+        elif "--max-concurrency" not in explicit and max_concurrency > self.default_max_concurrency:
             max_concurrency = self.default_max_concurrency
             updates["max_concurrency"] = max_concurrency
-            if (
-                root.vision is not None
-                and root.vision.image_concurrency is not None
-                and root.vision.image_concurrency > max_concurrency
-            ):
-                updates["vision"] = replace(root.vision, image_concurrency=max_concurrency)
+            clamp_vision = True
+        if (
+            clamp_vision
+            and root.vision is not None
+            and root.vision.image_concurrency is not None
+            and root.vision.image_concurrency > max_concurrency
+        ):
+            updates["vision"] = replace(root.vision, image_concurrency=max_concurrency)
         spec = root.speculation
         if spec is not None and spec.draft_tokens > 0:
+            default_spec = getattr(context.defaults, "speculation", None) if context.defaults is not None else None
             spec_updates: dict[str, Any] = {}
             draft_tokens = spec.draft_tokens
             if "--mtp-draft-tokens" not in explicit and draft_tokens > self.default_draft_tokens:
                 draft_tokens = self.default_draft_tokens
                 spec_updates["draft_tokens"] = draft_tokens
             if "--speculative-token-capacity" not in explicit:
+                # Unified offload strips --speculative-token-capacity from child argv, so start from the
+                # recipe default before clamping rather than inheriting a lower parent CLI override.
+                base_spec = (
+                    replace(spec, token_capacity=default_spec.token_capacity)
+                    if (self.unified_offload_child and default_spec is not None)
+                    else spec
+                )
                 target_cap = max(draft_tokens + 1, self.default_speculative_token_capacity)
-                if spec.effective_token_capacity(max_concurrency) > target_cap:
+                if base_spec.effective_token_capacity(max_concurrency) > target_cap:
                     spec_updates["token_capacity"] = target_cap
+                elif base_spec.token_capacity != spec.token_capacity:
+                    spec_updates["token_capacity"] = base_spec.token_capacity
             if "--speculative-graph-budget" not in explicit and spec.packed_verification and spec.graph_budget is not None:
                 spec_updates["graph_budget"] = None
             if spec_updates:
                 updates["speculation"] = replace(spec, **spec_updates)
         return replace(root, **updates) if updates else root
 
-    def resolved_predictor_mode(self) -> str:
-        """Resolve ``auto`` to ``learned`` when weights or a published predictor exist, else ``none``."""
+    def resolved_predictor_mode(self, *, world_size: int | None = None) -> str:
+        """Resolve ``auto`` predictor mode for the target tensor-parallel world size.
+
+        When ``world_size > 1`` and the recipe sets ``default_multi_gpu_predictor`` (e.g. ``"none"``
+        for high-residency DeepSeek-V4.1 TrellisMX TP>=2 offload), ``auto`` resolves to that mode
+        while still allowing knapsack priorities from the pinned predictor checkpoint. Otherwise
+        ``auto`` resolves to ``learned`` when weights or a published predictor exist, else ``none``.
+        Explicit ``--offload-predictor`` overrides are always honored.
+        """
         if self.predictor_mode != "auto":
             return self.predictor_mode
+        if world_size is not None and world_size > 1 and self.default_multi_gpu_predictor is not None:
+            return self.default_multi_gpu_predictor
         if self.predictor_weights is not None or self.default_predictor_model is not None:
             return "learned"
         return "none"
+
+    def uses_default_knapsack(self, *, world_size: int | None = None) -> bool:
+        """True when ``auto`` resolved to multi-GPU ``none`` and should still fetch pinned knapsack priorities."""
+        return (
+            self.predictor_mode == "auto"
+            and world_size is not None
+            and world_size > 1
+            and self.default_multi_gpu_predictor == "none"
+        )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -668,11 +865,45 @@ class TieredMoeOffloadParameters(ParameterGroup):
                     "--offload-predictor and --offload-predictor-weights "
                     "require --enable-offload"
                 )
+            if self.offload_max_concurrency is not None:
+                raise UsageError("--offload-max-concurrency requires --enable-offload")
             if self.extents_dir is not None and any(
-                gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus
+                gpu.capability not in self.SUPPORTED_GPU_CAPABILITIES for gpu in context.gpus
             ):
                 raise UsageError("--offload-extents-dir requires SM120/SM121 packed FP4 experts")
             return
+        root = context.root
+        if self.offload_max_concurrency is not None:
+            from ignition.parameters import parse_tp_int_schedule, validate_tp_int_schedule
+
+            parsed_offload_mc = parse_tp_int_schedule(
+                self.offload_max_concurrency,
+                flag="--offload-max-concurrency",
+                min_value=1,
+                max_value=getattr(root, "max_concurrency_limit", None) if root is not None else None,
+            )
+            if isinstance(parsed_offload_mc, dict):
+                if context.command is not None and context.command != "export":
+                    raise UsageError(
+                        "--offload-max-concurrency per-TP mapping is supported by ignition export with --tp only"
+                    )
+                if self.offload_only:
+                    raise UsageError(
+                        "--offload-max-concurrency per-TP mapping is for unified export; "
+                        "use --max-concurrency TP:N,... with --offload-only"
+                    )
+                validate_tp_int_schedule(
+                    parsed_offload_mc,
+                    tp_sizes=tuple(getattr(context, "tp_sizes", ())),
+                    flag="--offload-max-concurrency",
+                )
+            if (
+                (self.offload_only or (context.command is not None and context.command != "export"))
+                and "--max-concurrency" in context.explicit_flags
+            ):
+                raise UsageError(
+                    "--offload-max-concurrency cannot accompany explicit --max-concurrency outside unified export"
+                )
         if (
             self.predictor_mode == "learned"
             and self.predictor_weights is None
@@ -682,11 +913,14 @@ class TieredMoeOffloadParameters(ParameterGroup):
                 "--offload-predictor learned requires --offload-predictor-weights PATH "
                 "for models without a published predictor"
             )
-        if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+        if any(gpu.capability not in self.SUPPORTED_GPU_CAPABILITIES for gpu in context.gpus):
             raise UsageError("--enable-offload requires SM120/SM121 packed FP4 experts")
-        root = context.root
         if root is not None and root.mixed_prefill is not None and root.mixed_prefill.enabled:
             raise UsageError("--enable-offload cannot accompany --mixed-prefill")
+
+    def _preserves_parent_offload_concurrency(self, context: ParameterContext) -> bool:
+        """True when the unified offload child inherits parent concurrency and speculative caps."""
+        return False
 
     def unified_export_variants(
         self, context: ParameterContext, *, kernel_cache, staging_dir=None,
@@ -694,30 +928,58 @@ class TieredMoeOffloadParameters(ParameterGroup):
         if not self.enabled or self.offload_only:
             return None
         from dataclasses import replace
-        import hashlib
-        from pathlib import Path
-        from ignition.parameters import UnifiedExportVariant
+        from ignition.parameters import (
+            UnifiedExportVariant,
+            parse_tp_int_schedule,
+            resolve_tp_int_value,
+        )
 
         lcm_shards = getattr(context, "lcm_shards", None)
-        if self.extents_dir is not None:
-            extents_dir = self.extents_dir
-        elif staging_dir is not None:
-            extents_dir = str(Path(staging_dir) / "tiered-moe-extents")
-        else:
-            model_tag = context.recipe.name if context.recipe is not None else "model"
-            parts = [model_tag]
-            checkpoint = context.checkpoint
-            if checkpoint is not None:
-                key = hashlib.sha256(
-                    f"{checkpoint.alias}\0{checkpoint.repository}\0{checkpoint.revision}".encode()
-                ).hexdigest()[:16]
-                parts.append(key)
-            if lcm_shards is not None:
-                parts.append(f"lcm{lcm_shards}")
-            elif context.world_size is not None:
-                parts.append(f"tp{context.world_size}")
-            extents_dir = str(Path(kernel_cache) / "tiered-moe-extents" / "-".join(parts))
+        extents_dir = self.resolve_extents_dir(
+            context, kernel_cache=kernel_cache, staging_dir=staging_dir,
+        )
         optional_resident = lcm_shards is not None
+        auto_extents_dir = self.extents_dir is None
+        preserve_parent_offload = self._preserves_parent_offload_concurrency(context)
+        offload_mc: int | None = None
+        if not preserve_parent_offload and self.offload_max_concurrency is not None:
+            parsed_offload_mc = parse_tp_int_schedule(
+                self.offload_max_concurrency,
+                flag="--offload-max-concurrency",
+                min_value=1,
+                max_value=getattr(context.root, "max_concurrency_limit", None) if context.root is not None else None,
+            )
+            resolved_mc, resolved_explicit = resolve_tp_int_value(
+                parsed_offload_mc,
+                tp=context.world_size,
+                tp_sizes=tuple(getattr(context, "tp_sizes", ())),
+                default=self.default_max_concurrency,
+                flag="--offload-max-concurrency",
+            )
+            if resolved_explicit:
+                offload_mc = resolved_mc
+        if preserve_parent_offload:
+            if "--max-concurrency" in context.explicit_flags and context.root is not None:
+                planned_offload_mc = context.root.max_concurrency
+            elif context.root is not None:
+                planned_offload_mc = min(context.root.max_concurrency, self.default_max_concurrency)
+            else:
+                planned_offload_mc = self.default_max_concurrency
+        elif offload_mc is not None:
+            planned_offload_mc = offload_mc
+        elif "--max-concurrency" in context.explicit_flags and context.defaults is not None:
+            # Stripping --max-concurrency returns the offload child to the recipe default before clamping.
+            planned_offload_mc = min(context.defaults.max_concurrency, self.default_max_concurrency)
+        elif context.root is not None:
+            planned_offload_mc = min(context.root.max_concurrency, self.default_max_concurrency)
+        else:
+            planned_offload_mc = self.default_max_concurrency
+        clamp_image_concurrency = (
+            context.root is not None
+            and context.root.vision is not None
+            and context.root.vision.image_concurrency is not None
+            and context.root.vision.image_concurrency > planned_offload_mc
+        )
         resident = replace(
             self,
             enabled=False,
@@ -725,13 +987,45 @@ class TieredMoeOffloadParameters(ParameterGroup):
             predictor_mode="auto",
             predictor_weights=None,
             extents_dir=extents_dir,
+            offload_max_concurrency=None,
+            auto_extents_dir=auto_extents_dir,
+            unified_offload_child=False,
+            unified_offload_max_concurrency=None,
         )
         offload = replace(
             self,
             enabled=True,
             offload_only=True,
             extents_dir=extents_dir,
+            offload_max_concurrency=None,
+            auto_extents_dir=auto_extents_dir,
+            unified_offload_child=not preserve_parent_offload,
+            unified_offload_max_concurrency=None if preserve_parent_offload else planned_offload_mc,
         )
+        offload_strip = [
+            "--enable-offload",
+            "--offload-only",
+            "--offload-extents-dir",
+            "--offload-max-concurrency",
+        ]
+        if not preserve_parent_offload:
+            offload_strip.extend((
+                "--max-concurrency",
+                "--speculative-token-capacity",
+                "--speculative-graph-budget",
+            ))
+        if clamp_image_concurrency:
+            offload_strip.append("--image-concurrency")
+        offload_extra = [
+            "--enable-offload",
+            "--offload-only",
+            "--offload-extents-dir",
+            extents_dir,
+        ]
+        if clamp_image_concurrency:
+            offload_extra.extend(("--image-concurrency", str(planned_offload_mc)))
+        if offload_mc is not None:
+            offload_extra.extend(("--max-concurrency", str(offload_mc)))
         return (
             UnifiedExportVariant(
                 label="resident",
@@ -742,6 +1036,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
                     "--offload-predictor",
                     "--offload-predictor-weights",
                     "--offload-extents-dir",
+                    "--offload-max-concurrency",
                 ),
                 extra_args=("--offload-extents-dir", extents_dir),
                 optional_on_capacity_error=optional_resident,
@@ -749,12 +1044,8 @@ class TieredMoeOffloadParameters(ParameterGroup):
             UnifiedExportVariant(
                 label="offload",
                 group=offload,
-                strip_flags=(
-                    "--enable-offload",
-                    "--offload-only",
-                    "--offload-extents-dir",
-                ),
-                extra_args=("--enable-offload", "--offload-only", "--offload-extents-dir", extents_dir),
+                strip_flags=tuple(offload_strip),
+                extra_args=tuple(offload_extra),
                 optional_on_capacity_error=False,
             ),
         )
@@ -769,7 +1060,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:
         if not self.enabled:
-            return ["--offload-extents-dir", self.extents_dir] if self.extents_dir is not None else []
+            return ["--offload-extents-dir", self.extents_dir] if self._has_user_extents_dir else []
         args = ["--enable-offload"]
         if self.offload_only:
             args.append("--offload-only")
@@ -777,14 +1068,119 @@ class TieredMoeOffloadParameters(ParameterGroup):
             args.extend(["--offload-predictor", self.predictor_mode])
         if self.predictor_weights is not None:
             args.extend(["--offload-predictor-weights", self.predictor_weights])
-        if self.extents_dir is not None:
+        if (
+            self.offload_max_concurrency is not None
+            and not self.offload_only
+            and getattr(context, "command", None) in (None, "export")
+        ):
+            args.extend(["--offload-max-concurrency", self.offload_max_concurrency])
+        if self._has_user_extents_dir:
             args.extend(["--offload-extents-dir", self.extents_dir])
         return args
 
     def status_parts(self, context: ParameterContext) -> list[str]:
         if not self.enabled:
-            return ["shared slab extents"] if self.extents_dir is not None else []
-        mode = self.resolved_predictor_mode()
+            return ["shared slab extents"] if self._has_user_extents_dir else []
+        mode = self.resolved_predictor_mode(world_size=getattr(context, "world_size", None))
         if not self.offload_only and getattr(context, "command", None) == "export":
             return [f"unified resident + tiered MoE offload ({mode})"]
         return [f"tiered MoE offload ({mode})"]
+
+
+@dataclass(frozen=True)
+class KvCacheDtypeParameters(ParameterGroup):
+    """Precision of paged global KV cache storage."""
+
+    default_group: ClassVar[str | None] = "capacity and compression"
+
+    dtype: str = param(
+        "fp8",
+        flag="--kv-cache-dtype",
+        metavar="DTYPE",
+        choices_attr="supported_dtypes",
+        enabled_fn=lambda g, _: len(g.supported_dtypes) > 1,
+        manifest_key="kv_cache_dtype",
+        dict_key="kv_cache_dtype",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="fp8",
+        help="precision of KV cache storage; nvfp4 uses SM120/SM121 block-16 4-or-6"
+             " NVFP4 (nvfp4_4o6k), reducing global KV page bytes by 43.75% (+77.8% global KV capacity);"
+             " bf16 uses native 16-bit BF16 KV storage",
+        status_label=lambda v: f"KV cache {v.upper()}" if v != "fp8" else None,
+    )
+    supported_dtypes: tuple[str, ...] = ("fp8", "nvfp4")
+    # Per-rank FP8 byte counts of the global target KV planes quantized to nvfp4_4o6k, keyed by world_size.
+    nvfp4_global_page_bytes: tuple[tuple[int, int], ...] = ()
+    # Picklable callback mapping (fp8_costs, ParameterContext) -> (bf16_state_row_bytes, bf16_page_bytes).
+    bf16_rank_costs_fn: Callable[[Any, ParameterContext], tuple[int, int]] | None = None
+
+    def __post_init__(self):
+        if not self.supported_dtypes or any(not isinstance(v, str) or not v for v in self.supported_dtypes):
+            raise ValueError("supported_dtypes must be a nonempty tuple of precision names")
+        seen_worlds: set[int] = set()
+        for world_size, nbytes in self.nvfp4_global_page_bytes:
+            if type(world_size) is not int or world_size <= 0 or type(nbytes) is not int or nbytes <= 0 or nbytes % 16:
+                raise ValueError("nvfp4_global_page_bytes entries must be positive (world_size, 16-aligned bytes)")
+            if world_size in seen_worlds:
+                raise ValueError(f"duplicate nvfp4_global_page_bytes entry for world_size={world_size}")
+            seen_worlds.add(world_size)
+        if self.bf16_rank_costs_fn is not None and not callable(self.bf16_rank_costs_fn):
+            raise TypeError("bf16_rank_costs_fn must be callable or None")
+
+    def _global_fp8_page_bytes(self, context: ParameterContext) -> int:
+        assert context.world_size is not None
+        global_fp8_bytes = dict(self.nvfp4_global_page_bytes).get(context.world_size)
+        if global_fp8_bytes is None:
+            raise UsageError(
+                f"--kv-cache-dtype nvfp4 has no declared global KV page byte count for {context.alias}"
+                f" at TP={context.world_size}"
+            )
+        return global_fp8_bytes
+
+    def _require_bf16_rank_costs_fn(self, context: ParameterContext) -> Callable[[Any, ParameterContext], tuple[int, int]]:
+        if self.bf16_rank_costs_fn is None:
+            raise UsageError(
+                f"--kv-cache-dtype bf16 has no declared BF16 cost mapping for {context.alias}"
+            )
+        return self.bf16_rank_costs_fn
+
+    def _bf16_costs_for(self, costs: Any, context: ParameterContext) -> tuple[int, int]:
+        fn = self._require_bf16_rank_costs_fn(context)
+        bf16_row, bf16_page = fn(costs, context)
+        if type(bf16_row) is not int or type(bf16_page) is not int or bf16_row <= 0 or bf16_page <= 0:
+            raise ValueError(
+                f"bf16_rank_costs_fn must return positive (state_row_bytes, page_bytes) ints,"
+                f" got ({bf16_row!r}, {bf16_page!r})"
+            )
+        return bf16_row, bf16_page
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.dtype == "bf16":
+            self._require_bf16_rank_costs_fn(context)
+            return
+        if self.dtype != "nvfp4":
+            return
+        if context.gpus and any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+            raise UsageError("--kv-cache-dtype nvfp4 requires SM120 or SM121 GPUs")
+        if context.recipe is not None and context.recipe.page_tokens != 128:
+            raise UsageError(
+                f"--kv-cache-dtype nvfp4 requires 128-token KV pages"
+                f" ({context.alias} uses {context.recipe.page_tokens})"
+            )
+        if context.world_size is not None:
+            self._global_fp8_page_bytes(context)
+
+    def adjust_rank_costs(self, costs: Any, context: ParameterContext) -> Any:
+        costs = super().adjust_rank_costs(costs, context)
+        if self.dtype == "bf16":
+            bf16_row, bf16_page = self._bf16_costs_for(costs, context)
+            return replace(costs, state_row_bytes=bf16_row, page_bytes=bf16_page)
+        if self.dtype != "nvfp4" or context.world_size is None:
+            return costs
+        saved = self._global_fp8_page_bytes(context) * 7 // 16
+        return replace(
+            costs,
+            state_row_bytes=costs.state_row_bytes - saved,
+            page_bytes=costs.page_bytes - saved,
+        )

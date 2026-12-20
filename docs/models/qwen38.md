@@ -1,9 +1,13 @@
-# Qwen3.8 and Qwen4 recipes
+# Qwen3.5, Qwen3.8, and Qwen4 recipes
 
-Covers `qwen38` (`Qwen3.8-Flash-Next`), `qwen4_35b` (`Qwen4-35B-A3B`), and
-`qwen38_dense` (`Qwen3.8-27B`). All three share `SamplingDefaults(temperature=1.0,
-top_p=0.95, top_k=20, min_p=0.0)` and vision support (`--image-concurrency`
-defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
+Covers `qwen38` (`Qwen3.8-Flash-Next`), `qwen4_35b` (`Qwen4-35B-A3B`),
+`qwen38_dense` (`Qwen3.8-27B`), and `qwen35_dense` (`Qwen3.5-4B`, `Qwen3.5-9B`).
+All four support vision (`--image-concurrency` defaults to `min(4, max_concurrency)`;
+`--language-model-only` omits vision). `qwen38`, `qwen4_35b`, and `qwen38_dense`
+share `SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20, min_p=0.0,
+presence_penalty=0.0)`; `qwen35_dense` declares the Qwen3.5 model-card defaults
+(`presence_penalty=1.5`, `temperature` in `[0.6, 1.0]`, `top_p` in `[0.8, 1.0]`,
+`top_k` in `[20, 40]`, `presence_penalty` in `[0.0, 2.0]`).
 
 ## `qwen38` (`qwen3.8-flash`) and `qwen4_35b` (`qwen4-35b-a3b`)
 
@@ -12,38 +16,82 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   pages); `qwen4-35b-a3b` -> local `/data/models/Qwen4-35B-A3B-NVFP4` (32.6 GiB
   stored / 21.9 GiB device, TP1/2/4, 1,048,576-token context, 64-token pages).
 - **Precision and PLE tables:** FP8 E4M3 KV pages with BF16 QSA selector keys.
+  Checkpoints may store `lm_head` in BF16 or checkpoint-native MXFP8
+  (`quant_algo: "MXFP8"` with `group_size: 32` or `weight_block_size: [1, 32]`);
+  native MXFP8 vocabulary heads are
+  loaded directly and shared across target decoding, prompt logprobs, prefix
+  resume, MTP (without synthesizing an NVFP4 draft head), and DFlash2 by
+  default. With `--draft-head-quantization nvfp4`, preparation derives a
+  separate NVFP4 proposal head from BF16 or native MXFP8 `lm_head` weights
+  (keeping the target head for verification); `--draft-head-quantization mxfp8`
+  requires a BF16 checkpoint `lm_head`.
   Qwen PLE n-gram tables (26.8 GiB for Flash Next) store once in the core and
   deliver indirectly into GPU row buffers before layer 1; Helios reads from disk
   by default (sharing reader and row cache across local GPUs) or from host RAM
   with `flare run --embedding-table-storage ram`. Each vision feature slot holds
   16,384 BF16 vectors of width 2,560 (`80 MiB` per rank; `320 MiB` for 4 slots).
-- **Speculation:** Default MTP (5 drafts, packed 128-row target cap: 21 packed +
-  7 width-one graphs at concurrency 32). `--speculative-method dflash2` selects
+- **Speculation:** Default MTP uses 5 drafts, a 128-token target capacity and a
+  budget of 64 packed graphs excluding width-one graphs. Offload-only export
+  defaults to 4 requests and 8 target tokens. Without an explicit graph budget,
+  offload uses rectangular verification at concurrency 4 or below and the
+  canonical packed catalog above 4. `--speculative-method dflash2` selects
   `incoai/Qwen3.8-Flash-Next-DFlash2@a22a1744` (8-token block, up to 7 drafts,
   taps averaged hyperconnection layers 5/15/25/35/45, five 2,048-token draft
   rings); rejects `--mixed-prefill` and YaRN contexts `> 262,144`.
   `--online-mxfp8` and `--draft-head-quantization nvfp4|mxfp8` require
-  `--speculative-method dflash2`; `--mtp-expert-quantization nvfp4` requires
-  `--speculative-method mtp`.
+  DFlash2 or Qwen4 Tether. `--mtp-expert-quantization nvfp4` requires
+  `--speculative-method mtp`. `--online-mxfp8` defaults to
+  `--online-mxfp8-scope draft` (converting eligible BF16 DFlash2 draft
+  projections while leaving target and `lm_head` weights at checkpoint
+  precision); pass `--online-mxfp8-scope all` to also convert eligible BF16
+  target projections (`in_proj_b`/`in_proj_a` packed into `in_proj_qkvzba` with
+  32-row alignment padding, `indexer.index_qk_proj`, `shared_expert`
+  `gate_up`/`down_proj`, and `lm_head`; `lm_head` uses `activation_mode="auto"`
+  so b12x may select A16 or quantized activations automatically unless
+  `--native-dense-activations` forces quantized W8A8, and `shared_expert`
+  `down_proj` can also use fused MXFP8 activation quantization from 29 rows on
+  eligible shapes; replicated row-shard copies for `shared_expert` and
+  `in_proj_ba` remain SM120-only). Independently of
+  `--online-mxfp8`, BF16 MoE `gate.weight` and `shared_expert_gate.weight` pack
+  with 15 zero pad rows into one `[E + 16, H]` `router_and_gate` projection per
+  layer.
 - **Recipe-specific options (`Qwen38Parameters`):**
   - `--mixed-prefill`: captures mixed prompt/decode graphs (disabled by default;
     incompatible with `--force-moe-decode-a16`, `--enable-offload`, and
     `dflash2`).
   - `--force-moe-decode-a16`: packs NVFP4 target routed experts as W4A16 for
-    decode/verification while keeping calibrated A4 prefill; requires SM120/SM121
-    and rank-local intermediate width divisible by 64 (TP1/2).
+    decode/verification while keeping calibrated A4 prefill by default; requires
+    SM120/SM121 and rank-local intermediate width divisible by 64 (TP1/2).
+  - `--moe-prefill-activation {a4,a4-2term,a16}`: selects the routed-expert
+    prefill activation precision when `--force-moe-decode-a16` is enabled
+    (`a4` = single-term NVFP4, `a4-2term` = two-term residual NVFP4,
+    `a16` = BF16 W4A16 across both prefill and decode).
+  - `--force-dense-a16`: keeps BF16 activations (W8A16) for dense MXFP8
+    attention, GDN, shared-expert, and target vocabulary head projections across
+    all row counts, disabling fused MXFP8 activation-encoding shortcuts;
+    requires SM120/SM121 and rejects `--native-dense-activations`.
   - `--expert-scale-compression csf`: losslessly compresses NVFP4 routed-expert
-    scales on SM120/SM121 with shared per-rank scratch; incompatible with
-    `--enable-offload`.
-  - `--enable-offload` (`--offload-only`, `--offload-predictor`): exports a
-    unified fixed-residency + 3-tier MoE offload core on SM120/SM121.
+    scales on SM120/SM121 with shared per-rank scratch. Works alongside
+    `--enable-offload` (including with `--force-moe-decode-a16`) by keeping
+    compressed CSF scales resident in VRAM and offloading 2-tensor FP4 expert
+    slabs (using zero-copy direct-pool kernels on W4A4 paths when rank-local
+    intermediate width is divisible by 128 and staged per-layer CSF scale
+    expansion otherwise).
+  - `--enable-offload` (`--offload-only`, `--offload-predictor`,
+    `--offload-max-concurrency`): exports a unified fixed-residency + 3-tier
+    MoE offload core on SM120/SM121. Unified exports strip resident
+    `--max-concurrency`, `--speculative-token-capacity`, and
+    `--speculative-graph-budget` for offload (`-pool`) children, clamping them
+    to the offload default (`4`) unless `--offload-max-concurrency N|TP:N,...`
+    sets a scalar or per-TP concurrency.
   - `--shard-hyperconnections`: partitions the 320-wide hyperconnection
     bottleneck across TP2/TP4 (rounds partial gate logits to BF16 before
     reduction, changing rounding vs replicated default; incompatible with
     `--steering-sidecar`).
-  - `--steering-sidecar PATH`: removes up to two orthonormal directions from
-    attention outputs scaled per request by `core_parameters.steering_scale` in
-    `[0, 1]`.
+  - `--steering-sidecar PATH`: loads a safetensors file for attention-output
+    steering. Set `core_parameters.steering_scale` per request in `[0, 1]`.
+    Zero leaves the output unchanged. GPU export and native serving with
+    schema v2 remain unqualified (see [docs/TODO.txt](../TODO.txt)).
 - **YaRN context scaling (`qwen3.8-flash`):** Copy or link the snapshot into a
   local directory and add `"rope_type": "yarn"`, `"factor"` (up to `4.0` for
   `1,048,576` tokens, 64-aligned), and `"original_max_position_embeddings":
@@ -55,9 +103,100 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
 - **RoCE overlap note:** Single-host PCIe paths overlap QSA index
   projection/selection with QKV/norm/RoPE/KV-write; multi-host RoCE TP2 and TP4
   run group-split sharded QSA serially on the single captured stream.
-- **Qualification:** `qwen3.8-flash` is qualified end to end at TP1 and TP2;
-  TP4 and `qwen4-35b-a3b` RoCE sharded QSA remain open in
+- **Opt-in target vocabulary head quantization:** `--target-head-quantization mxfp8`
+  converts a BF16 `lm_head` to block-scaled MXFP8 while loading without enabling
+  full `--online-mxfp8 --online-mxfp8-scope all`, saving 595,968,000 bytes
+  divided by `world_size` on `qwen3.8-flash` and 476,774,400 bytes divided by
+  `world_size` on `qwen4-35b-a3b` (E4M3 values plus row-major and MMA-swizzled
+  UE8M0 scales). Checkpoints whose `lm_head` is already checkpoint-native MXFP8
+  reject `--target-head-quantization`. Target projections and shared DFlash2
+  heads without `--draft-head-quantization` use `activation_mode="auto"`, while
+  classic MTP continues drafting through its NVFP4 proposal head at `"a16"` and
+  uses the MXFP8 target head for verification; a separate
+  `--draft-head-quantization` head retains A16 execution and is reused when both
+  flags select `mxfp8`. Pre-`#211` end-to-end GPU qualification covered
+  `qwen3.8-flash` with DFlash2 on SM121; post-`#211` SM121 end-to-end
+  export/serving re-verification and remaining targets (`qwen4-35b-a3b`, classic
+  MTP, `--prompt-logprobs`, SM120/SM103) are tracked in
   [docs/TODO.txt](../TODO.txt).
+- **Qualification:** `qwen3.8-flash` is qualified end to end at TP1 and TP2
+  (including SM121 GB10 `M=33..64` PDL decode hyperconnections —
+  `DownDsmem16Pdl` and widened `GateNoSyncPdl` — at `M=48` and `M=64` on TP2
+  DFlash2 exported cores; discrete SM120/SM103 non-regression remains open in
+  [docs/TODO.txt](../TODO.txt));
+  `qwen4-35b-a3b` SM121 TP1 default-on fused PLE + packed `router_and_gate` and
+  opt-in `--speculative-method dflash2 --online-mxfp8 --online-mxfp8-scope all`
+  exported-core serving + `--reuse-weights` reload are verified on GB10; TP4,
+  `qwen4-35b-a3b` RoCE sharded QSA, SM120 TP2 A4 prefill, and checkpoint-native
+  MXFP8 `lm_head` GPU export and serving remain open in
+  [docs/TODO.txt](../TODO.txt).
+
+### Attention-output steering
+
+Set `schema_version` to `"2"` in the safetensors metadata. For each selected
+layer `i`, supply `layers.i.basis` as an FP32 or BF16 matrix of shape `[R, H]`.
+`R` is 1, 2, or 3. `H` is 2,560 for Qwen3.8 Flash Next and 2,048 for
+Qwen4-35B-A3B. Nonzero rows must be orthonormal. `layers.i.strength` is an
+FP32 scalar or an FP32 vector of length `R`, with each value in `[0, 2]`.
+At least one nonzero direction must have positive strength.
+
+The decoder reads the reduced attention output (`read_site="post_o_proj"`).
+By default it measures each component along the corresponding write direction.
+For oblique steering, provide `layers.i.read_basis` of the same shape in FP32
+or BF16. The decoder uses those rows without normalization, then subtracts
+components along `basis` weighted by strength and request scale. Preparation
+rejects `read_site="pre_o_proj"`.
+
+Schema v1 retains rank 2, a nonnegative finite scalar without an upper bound,
+and no separate read basis. Without a version or format tag, a file matching
+that layout in every layer uses v1 rules. Replacing the sidecar at the same
+path changes the target weight identity for `--reuse-weights`.
+
+### Qwen4 Tether on one GPU
+
+`--speculative-method tether` selects a parallel drafter for Qwen4-35B-A3B.
+It reads target attention pages and gated delta network state at the layers
+specified by the checkpoint. Each request retains the last accepted target
+residual. Tether has no draft KV ring. The drafter weights, proposal scratch
+and optional head still consume memory.
+
+For a cached prefix of length `n`, training pairs the residual at `n - 1`
+with the pending token at `n`. Draft query `s` rotates at `n - 1 + s`, plus the
+request's rotary offset. Verification starts at `n`. The target tokenizer
+assigns IDs 0 through 248,076, including its added tokens. The checkpoint
+pads the embedding and head to 248,320 rows. Tether excludes the unassigned
+rows 248,077 through 248,319 from proposals and successor scores.
+
+Pass a local directory containing `config.json` and `model.safetensors` with
+`--draft-checkpoint`. The default projection format is BF16. Select either
+`--draft-projection-quantization nvfp4` or `--online-mxfp8` to convert eligible
+draft projections. NVFP4 projections without an activation scale use BF16
+activations even with `--native-dense-activations`. Quantizing the drafter
+can change its proposals. The optional `--draft-head-quantization nvfp4` builds a
+separate proposal head from BF16 or checkpoint-native MXFP8. The target
+keeps its verification head. `--tether-ple` enables the trained n-gram
+projection and a second embedding request channel over the target table.
+Helios requires both channels to hold the largest graph. A Tether draft
+publishes one lookup per request and marks the remaining tokens in the
+graph inactive. Prefill and width-one decode mark the entire graph inactive
+on that channel. Both channels signal completion on every graph that uses
+the table.
+
+For the [Tether v4 checkpoint](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-Tether)
+and a local Qwen4-35B-A3B NVFP4 target snapshot in `TARGET`, run
+
+```bash
+hf download Avifenesh/Qwen4-35B-A3B-Tether config.json model.safetensors \
+  --revision c394ae253056d411d9d504c40720f21747ad2074 --local-dir ./tether
+ignition export "$TARGET" --gpus 0 --max-concurrency 2 --prefill-chunk-size 256 \
+  --speculative-method tether --draft-checkpoint ./tether --mtp-draft-tokens 7 \
+  --tether-ple --draft-head-quantization nvfp4 \
+  --autotune-effort off
+```
+
+Tether requires TP1 and separate prefill graphs. The checkpoint determines
+the maximum block width. The example targets SM121 with seven proposals and
+up to two active requests. Existing MTP and DFlash2 exports keep their defaults.
 
 ## `qwen38_dense` (`qwen3.8-27b`, `qwen3.8-27b-qad`)
 
@@ -89,3 +228,79 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   qualified on GB10 (SM121) and RTX 5090 (SM120, 1 image slot / concurrency 4 /
   chunk 2048). `qwen3.8-27b-qad` image qualification and biased BF16 vision
   projections on SM103 are tracked in [docs/TODO.txt](../TODO.txt).
+
+## `qwen35_dense` (`qwen3.5-4b`, `qwen3.5-9b`) and dense replacement checkpoints
+
+`qwen35_dense` shares the single-GPU preparation, decoder, vision, and chat-template
+machinery of `qwen38_dense` while declaring the Qwen3.5 model-card sampling
+defaults (`temperature=1.0` in `[0.6, 1.0]`, `top_p=0.95` in `[0.8, 1.0]`,
+`top_k=20` in `[20, 40]`, `min_p=0.0`, `presence_penalty=1.5` in `[0.0, 2.0]`,
+`repetition_penalty=1.0`, `frequency_penalty=0.0`) and no pinned speculative
+draft (`speculation=None`).
+
+- **Checkpoints (TP1, 262,144-token context, 128-token pages, 32 layers: 24 GDN
+  layers with 16 key heads / 32 value heads / 8,192 convolution channels + 8 full
+  attention layers with 16 query heads / 4 KV heads / `head_dim=256`):**
+  - `qwen3.5-4b`: `Qwen/Qwen3.5-4B` (8.7 GiB stored / 7.8 GiB language-model
+    device bytes, hidden width 2,560, MLP intermediate width 9,216). Declares
+    `tie_word_embeddings=true` and omits `lm_head.weight`; the vocabulary head
+    aliases `embed_tokens.weight` directly in BF16 with zero duplicate weight
+    storage and a declared rebuild alias (`head` -> `embedding.weight`). Vision
+    tower geometry is 1,024 width, 24 blocks, 16 heads (`head_dim=64`), 4,096
+    MLP width (`636.1 MiB` weights, `80 MiB`/slot features).
+  - `qwen3.5-9b`: `Qwen/Qwen3.5-9B` (18.0 GiB stored / 16.7 GiB language-model
+    device bytes, hidden width 4,096, MLP intermediate width 12,288). Declares
+    top-level `tie_word_embeddings=false` (omitted inside `text_config`) with an
+    untied BF16 `lm_head.weight`. Vision tower geometry is 1,152 width, 27
+    blocks, 16 heads (`head_dim=72`), 4,304 MLP width (`869.8 MiB` weights,
+    `128 MiB`/slot features).
+- **Precision, vision, and chat templates:** Plain BF16 checkpoints without a
+  `quantization_config` load directly for both text and vision; `--online-mxfp8`
+  converts eligible BF16 linear projections while retaining BF16 embeddings and
+  vocabulary heads. Vision validation accepts `vision_config.model_type` of
+  `qwen3_5_vision` or `qwen3_5` for the supported 12-block (`768/12/3072`),
+  24-block (`1024/16/4096`), and 27-block (`1152/16/4304`) towers.
+  Chat-template annotation dispatches by exact source SHA-256 against the
+  Qwen3.8 patch (`qwen38/assets/chat_template.patch.json`), the Qwen3.5 4B/9B
+  patch (`qwen38_dense/assets/chat_template.qwen35.patch.json`), and the
+  Qwen3.5-0.8B patch (`qwen38_dense/assets/chat_template.qwen35_08b.patch.json`),
+  failing closed on any unmatched template digest.
+- **Unregistered replacement routing:** Pinned aliases `qwen3.5-4b` and
+  `qwen3.5-9b`, their bare repository IDs (`Qwen/Qwen3.5-4B`,
+  `Qwen/Qwen3.5-9B`), and their pinned revisions resolve through `qwen35_dense`
+  with the Qwen3.5 model-card `SamplingDefaults`. Unpinned `@<revision>`
+  references to those repositories, other unregistered
+  `Qwen3_5ForConditionalGeneration` Hub repositories, and local directories
+  resolve through `qwen38_dense` (retaining its Qwen3.8-27B `SamplingDefaults`,
+  or `qwen35_08b` defaults when matching canonical 0.8B geometry);
+  `inspect_replacement` reads `config.json` to derive exact continuation-row and
+  KV-page costs, conservative `stored_bytes - tower_bytes` language-model byte
+  budgets (retaining unconsumed checkpoint tensors such as `mtp.*`), vision
+  budgets, context limit, vision support, and DFlash2 eligibility. On non-27B
+  replacements, planning disables DFlash2 when speculation flags are omitted and
+  rejects explicit speculation flags fail-closed.
+- **Qualification:** On SM120 (RTX PRO 5000 72GB, TP1), `qwen3.5-4b`,
+  `qwen3.5-9b`, and unregistered 4B replacement directories pass CUDA
+  vision/decoder parity tests, `ignition export`, and native
+  `flare run --verify-weights` text, thinking, and image serving across BF16
+  and `--online-mxfp8` (both `--language-model-only` and vision-enabled,
+  including default autotune effort on `qwen3.5-4b` BF16 and
+  `qwen3.5-9b --online-mxfp8`). SM121 and SM103 qualification is tracked in
+  [docs/TODO.txt](../TODO.txt).
+
+## `qwen35_08b` (`qwen3.5-0.8b`)
+
+- **Checkpoint (TP1, 262,144-token context, 128-token pages):**
+  - `qwen3.5-0.8b`: `Qwen/Qwen3.5-0.8B` (unquantized BF16, 1.63 GiB stored /
+    1.40 GiB language-model device, `tie_word_embeddings=true` aliasing
+    `lm_head` onto `embed_tokens.weight`). Uses 24 layers (`18` linear
+    attention with `16` key / `16` value GDN heads, `1:1` head ratio; `6` full
+    attention with `8` Q / `2` KV `head_dim=256` heads) and `speculation=None`.
+- **Vision:** Uses the shared `qwen38/vision.py` encoder parameterized by
+  `vision_config` (`hidden_size=768`, `num_heads=12`, `intermediate_size=3072`,
+  `depth=12`, `out_hidden_size=1024`, `201,185,792` B tower, `32 MiB`/slot).
+- **Qualification:** Full text + vision core export and native `flare run`
+  serving smoke checks passed on GB10 (SM121) using
+  `local-inference-lab/flashinfer#570` (`b12x` 1:1 scalar-GDN). SM120/SM103
+  exports, full numerical qualification, and upstream template-fixture wiring
+  are tracked in [docs/TODO.txt](../TODO.txt).

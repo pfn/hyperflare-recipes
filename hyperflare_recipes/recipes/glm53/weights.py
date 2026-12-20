@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from ignition.planning import SUPPORTED_ARCHITECTURES, SUPPORTED_CAPABILITIES
-from hyperflare_recipes.components.weights import DirectWeightLoader, MLPWeights
+from hyperflare_recipes.components.weights import DirectWeightLoader, MLPWeights, retained_storage_context
 from ignition.preparation.checkpoint import IndexedCheckpoint
 from ignition.preparation.persistent import persistent_cat, allocated_tensor_bytes
 from ignition.preparation.rebuild_manifest import weight_container
@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     import torch
     from b12x.moe.fused_moe import PreparedExperts
     from hyperflare_recipes.components.tiered_moe_offload import OffloadedLayerScales
+    from .steering import SteeringSidecar
 
 TEXT_PREFIX = "model.language_model"
 
@@ -72,11 +73,12 @@ class ModelWeights:
     head: object
     mtp: MTPWeights | None = None
     vision: object | None = None
+    steering: SteeringSidecar | None = None
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, mtp=False, expert_activation="a4",
              expand_expert_scales=False, draft_head_quantization=None, draft_projection_quantization=None,
-             language_model_only=False, tiered_packer=None):
+             language_model_only=False, tiered_packer=None, steering_sidecar=None):
         import torch
 
         from .model import create_model_tree
@@ -148,8 +150,28 @@ class ModelWeights:
                                     progress=progress if shard.rank == 0 else None,
                                     progress_label="Load vision weights") as loader:
                 vision = VisionWeights.load(tree.model.visual, loader)
+        steering = None
+        if steering_sidecar is not None:
+            from .steering import SteeringSidecar
+
+            steering = SteeringSidecar.load(
+                steering_sidecar,
+                device,
+                hidden_size=int(tree.model.language_model.config.hidden_size),
+                layer_count=len(tree.model.language_model.layers),
+            )
         torch.cuda.synchronize(device)
-        return cls(tree, shard, tuple(layers), scales, allocated_tensor_bytes(device) - before, head, draft, vision)
+        return cls(
+            tree,
+            shard,
+            tuple(layers),
+            scales,
+            allocated_tensor_bytes(device) - before,
+            head,
+            draft,
+            vision,
+            steering,
+        )
 
 
 class GlmWeightLoader(DirectWeightLoader):
@@ -323,8 +345,9 @@ class GlmWeightLoader(DirectWeightLoader):
         if type(expert_count) is not int or not 1 <= expert_count <= 288:
             raise ValueError("GLM expert count must be in [1, 288]")
         local = 2048 // self.shard.world_size
-        return tuple(torch.empty(shape, dtype=torch.float8_e4m3fn, device=self.device) for shape in (
-            (expert_count, 2 * local, 256), (expert_count, 4096, local // 16)))
+        with retained_storage_context():
+            return tuple(torch.empty(shape, dtype=torch.float8_e4m3fn, device=self.device) for shape in (
+                (expert_count, 2 * local, 256), (expert_count, 4096, local // 16)))
 
     def load_mtp(self, scale_scratch, *, temporary_draft_proj=False):
         prefix = self._layer(45)

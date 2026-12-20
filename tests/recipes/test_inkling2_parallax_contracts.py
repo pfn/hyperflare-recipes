@@ -850,7 +850,7 @@ def test_sm103_triton_kernels_compile_offline_to_cubin_with_zero_spills():
     sig_conv_fwd = {
         "X": "*bf16", "Weight": "*fp32", "Dynamic": "*bf16", "History": "*bf16",
         "Requests": "*i64", "Positions": "*i64", "QueryStarts": "*i32", "Slots": "*i64",
-        "Y": "*bf16", "Previous": "*bf16", "Add0": "*bf16", "Add1": "*bf16",
+        "Y": "*bf16", "Previous": "*bf16", "Add0": "*bf16", "Add1": "*bf16", "raw_slot": "i32",
     }
     sig_conv_dec = {
         "X": "*bf16", "Weight": "*fp32", "Dynamic": "*bf16", "History": "*bf16",
@@ -872,7 +872,7 @@ def test_sm103_triton_kernels_compile_offline_to_cubin_with_zero_spills():
                 f"conv_fwd_dyn{int(dynamic)}_add{int(add0)}{int(add1)}",
                 _conv_forward,
                 sig_conv_fwd,
-                ce_conv,
+                ce_conv | {"SAVE_RAW": False},
                 dict(num_warps=4, enable_fp_fusion=False, launch_pdl=add0),
             ))
             cases.append((
@@ -2062,7 +2062,7 @@ def test_parallax_recipe_forwarding_and_dspark_mxfp8_support(monkeypatch):
         headroom_bytes=0,
         reserve_bytes=0,
         costs=SimpleNamespace(state_row_bytes=1024),
-        recipe=SimpleNamespace(context=1048576),
+        recipe=SimpleNamespace(context=1048576, preparation_capabilities=None),
         speculation=SimpleNamespace(mtp_only=False, token_capacity=256, graph_budget=32),
         parameters=fake_params,
         hbm_active_slots=232,

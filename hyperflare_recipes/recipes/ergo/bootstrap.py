@@ -2,11 +2,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepare single- or multi-rank Pure-TP Ergo graphs with FP8 hybrid KV caches."""
+"""Prepare single- or multi-rank Pure-TP Ergo graphs with FP8 or NVFP4 global KV caches."""
 
 from __future__ import annotations
 
-import contextlib
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
@@ -19,9 +18,11 @@ from hyperflare_recipes.components.collectives import (
     create_all_reduce_runtime,
 )
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.paged_resume import PreparedResume
+from hyperflare_recipes.components.paged_state import NVFP4_HEAD_DIM, validate_kv_cache_dtype
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.prompt_logprobs import (
     PreparedScoredPrefill,
@@ -30,6 +31,7 @@ from hyperflare_recipes.components.prompt_logprobs import (
     prefill_variants,
     terminal_prefill_capacities,
 )
+from hyperflare_recipes.components.weights import transient_storage_context
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from ignition.preparation import runtime_core_pb2 as contract_proto
 from ignition.components.capacity import (
@@ -76,6 +78,11 @@ class PreparationConfig(BasePreparationConfig):
     hosts: tuple[str, ...] | None = None
     minimum_pages: int = 8
     draft_checkpoint: str | None = None
+    draft_is_embedded: bool = False
+
+    @property
+    def kv_cache_dtype(self) -> str:
+        return self.parameters.kv_cache_dtype.dtype
 
     @property
     def native_dense_activations(self) -> bool:
@@ -116,6 +123,7 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self):
         if not isinstance(self.parameters, ErgoParameters):
             raise TypeError("Ergo PreparationConfig requires ErgoParameters")
+        validate_kv_cache_dtype(self.kv_cache_dtype)
         from ignition.planning import host_shape_error
 
         error = host_shape_error(self.roce_ring, self.roce_chain, None if self.hosts is None else len(self.hosts))
@@ -168,11 +176,28 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
     device_id = config.device if config.devices is None else config.devices[rank]
     device = torch.device("cuda", device_id)
     torch.cuda.set_device(device)
+    if config.kv_cache_dtype == "nvfp4" and torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        raise ValueError("Ergo --kv-cache-dtype nvfp4 requires SM120 or SM121 GPUs")
 
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
         headers = [s.header_sha256 for s in manifest.shards]
-    draft_snapshot = Path(config.draft_checkpoint).resolve() if config.drafting else None
+    draft_snapshot = None
+    if config.drafting:
+        from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
+        from .dspark_config import DRAFT_DIRECTORY, DSPARK_ALLOW_PATTERNS, DSPARK_REPOSITORY, DSPARK_REVISION
+
+        draft_snapshot = resolve_draft_snapshot(
+            config.draft_checkpoint,
+            repository=DSPARK_REPOSITORY,
+            revision=DSPARK_REVISION,
+            rank=rank,
+            hosts=config.hosts,
+            allow_patterns=DSPARK_ALLOW_PATTERNS,
+            allow_sharded=True,
+            local_subdir=snapshot / DRAFT_DIRECTORY,
+            expect_local_subdir=config.draft_is_embedded,
+        ).resolve()
     weights = ModelWeights.load(
         manifest,
         device,
@@ -184,16 +209,15 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
     del manifest
     release_unused()
 
-    transient = contextlib.ExitStack()
-    if core_storage is not None:
-        transient.enter_context(core_storage.transient())
-
     effective_context = min(config.context, weights.config.text["max_position_embeddings"])
     effective_context = (effective_context // PAGE_TOKENS) * PAGE_TOKENS
     if config.prefill_chunk_size > effective_context:
         raise ValueError("Ergo prefill chunk size exceeds the checkpoint's max_position_embeddings")
 
-    layout = continuation_layout(weights.config, shard)
+    if config.kv_cache_dtype == "nvfp4" and weights.config.head_dim != NVFP4_HEAD_DIM:
+        raise ValueError(f"Ergo --kv-cache-dtype nvfp4 requires head_dim={NVFP4_HEAD_DIM}, got {weights.config.head_dim}")
+
+    layout = continuation_layout(weights.config, shard, kv_cache_dtype=config.kv_cache_dtype)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if core_storage is None:
         snapshots = min(snapshots, 256)
@@ -207,7 +231,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
     prep_pages = (config.prefill_chunk_size + PAGE_TOKENS - 1) // PAGE_TOKENS + 2 * slots
     pages = max(prep_pages, config.minimum_pages)
     initial_pages = prep_pages if core_storage is not None else pages
-    bytes_per_page = page_bytes(weights.config, shard)
+    bytes_per_page = page_bytes(weights.config, shard, kv_cache_dtype=config.kv_cache_dtype)
     total_memory = minimum_across_ranks(torch.cuda.mem_get_info(device)[1], group)
 
     with phase(progress, "Allocate model state"):
@@ -221,6 +245,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             maximum_pages=max(pages, total_memory // bytes_per_page),
             maximum_rows=total_memory // layout.row_bytes,
             backed_slots=min(state_rows + 1, 1 + 2 * slots) if core_storage is not None else None,
+            kv_cache_dtype=config.kv_cache_dtype,
         )
         vocabulary = weights.config.vocabulary
         requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
@@ -231,6 +256,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         completion_width = max((w for _, w, _ in config.speculative_round_shapes), default=1)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + completion_width), device=device)
+        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame, shard=shard)
 
         coordinator = CollectivePreparation(group) if group is not None else None
         ipc = None if core_storage is None else core_storage.peer_storage
@@ -294,10 +320,11 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                     ipc=ipc,
                 )
 
+        kv_dtype_label = "nvfp4_4o6k" if config.kv_cache_dtype == "nvfp4" else "float8_e4m3fn"
         identity_payload = dict(
             config=weights.config.text,
             headers=headers,
-            kv_dtype="float8_e4m3fn",
+            kv_dtype=kv_dtype_label,
             world_size=shard.world_size,
             contract="ergo.text.v1",
         )
@@ -534,7 +561,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
 
     if speculation is not None:
         speculation.release_examples()
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+    transient_tune = transient_storage_context(core_storage)
+    with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     torch.cuda.synchronize(device)
     arena.release_preparation()
@@ -608,7 +636,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         page_bytes=bytes_per_page,
         page_tokens=PAGE_TOKENS,
         kv_bytes=pages * bytes_per_page,
-        kv_dtype="float8_e4m3fn",
+        kv_dtype=kv_dtype_label,
         completion_output_bytes=completion.nbytes,
         operator_scratch_bytes=arena.nbytes,
         graphs=len(graphs),
@@ -654,6 +682,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         buffers=buffers,
         signatures=signatures,
         max_active=config.max_active,
+        grammar_delivery=grammar_delivery,
         session=session,
         server_config=server_config,
         memory_report=memory,

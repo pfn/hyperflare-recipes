@@ -7,20 +7,49 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
 `add_generation_prompt=false`). DeepSeek V4.1 also accepts integer scores
 `1..=100` in `reasoning_effort` (prompt hint, not a token budget).
 
-## `deepseek41` (`deepseek-v4.1-flash`)
+## `deepseek41` (`deepseek-v4.1-flash`, `deepseek-v4.1-flash-1214`)
 
-- **Checkpoint and topology:** `deepseek-ai/DeepSeek-V4.1-Flash-1017` (475.2 GiB
-  stored / 285.5 GiB device, 1,048,576-token context, 128-token logical pages,
+- **Checkpoints and topology:** `deepseek-ai/DeepSeek-V4.1-Flash-1017` and
+  `deepseek-ai/DeepSeek-V4.1-Flash-1214` (475.2 GiB stored / 285.5 GiB device,
+  1,048,576-token context, 128-token logical pages,
   `SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1)`). Supports TP3, TP4,
   TP6 (plus TP1 and TP2 with `--enable-offload`, and explicit SM103 TP1). When a
   snapshot-local TrellisMX sidecar (`trellismx_tp{W}/` or canonical
   `trellismx_tp2/` resharded on the fly for `W` in `{1, 2, 3, 4, 6}`) is present,
   resident TP2 is also supported without `--enable-offload`, and unified multi-TP
   exports share canonical TrellisMX atoms across resident and offloaded topologies.
+  Uniform-per-layer EXL3 `mul1` checkpoints (`quant_method == "exl3"`,
+  `codebook == "mul1"`, sentinel `0x83DCD12D`, routed expert bitrates `1.5`,
+  `2`, `2.5`, `3`, `3.5`, `4`, `5`, and `6`) are implemented on SM120 and
+  SM121 for resident TP1, TP2, TP3, and TP6 (TP4 is excluded because
+  128-channel EXL3 Hadamard blocks require `2304 % (TP * 128) == 0`). EXL3
+  checkpoints take precedence over co-located TrellisMX sidecars, clear the
+  implicit `csf` expert scale-compression default, and reject SM103,
+  `--enable-offload` / `--offload-extents-dir`, and TrellisMX sidecars
+  fail-closed. Unquantized floating-point dense projections without `.scale`
+  (such as FP16 `layers.{1,14}.engram.wkv.weight`) are quantized to MXFP8 at
+  load time; full export requires the external FP8 Engram tables
+  (`layers.{1,14}.engram.embed.weight` and `.scale`, e.g. `model-00047` and
+  `model-00048` from the matching base checkpoint) to be present and indexed
+  in the checkpoint snapshot. Present EXL3 qualification covers
+  integer-bitrate two-host TP2 exported-core serving on SM121 (NVIDIA GB10).
+  Half-bit SM121 verification covers synthetic dense and routed-expert parity
+  at `1.5`, `2.5`, and `3.5` bpw, plus
+  `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` routed-expert parity at
+  Layers 0 (`3` bpw) and 18 (`2.5` bpw) and FP16-to-MXFP8 Engram projection
+  loading at Layer 1. Half-bit exported-core serving (single-host or two-host)
+  and discrete SM120 EXL3 execution remain unqualified.
   TP3 splits 2,304-wide experts cleanly into 768-wide shards, pads 8 attention
   output groups to 9 (zero query/output weights on rank 2's extra group), and
   shards vocabulary into 43,136-row slices (excluding 128 padded logits before
-  sampling).
+  sampling). On SM120/SM121, multi-TP resident MXFP4 exports (`lcm_shards > 1`,
+  for example `--tp 4,6`, `--tp 3,6`, or `--tp 3,4`) automatically share
+  2-tensor canonical logical FP4 routed-expert atoms across deployments while
+  preserving per-TP CSF block scales and repacking weights in place at startup
+  via `w4a8_resident_repack` (pre-encoded `mxfp4_csf` checkpoints using
+  `w13_layout="w31"` fall back cleanly to unshared resident weights; remaining
+  multi-GPU topologies and `--enable-offload` coexistence smoke are tracked in
+  `docs/TODO.txt`).
 - **Engram tables:** 188.8 GiB stored once in the core in checkpoint row order
   (each host holds the full table; local ranks share reader/cache; TP4 assigns
   2 bigram, 2 trigram, and 2 four-gram heads round-robin per rank; TP3 divides
@@ -47,18 +76,20 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     [`packed-prefill-design.md`](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/packed-prefill-design.md)).
   - `--vocabulary-parallel-sampling`: keeps proposal/verification probabilities
     on vocabulary-owning ranks (admits TP2, TP4, and TP6, plus TP3 on
-    cross-host SM121 RoCE or when PCIe `DcpAllToAll` supports TP3; also admits
+    cross-host RoCE ranks, SM121, or when PCIe `DcpAllToAll` supports TP3; also admits
     TP1 with `--enable-offload` for non-DFly2 unified exports, where TP1
     executes single-GPU full-vocabulary sampling while retaining the
     vocabulary-parallel `markov_head` LCM partition layout). Requires positive
-    draft depth, BF16 or FP8 Markov weights (rejects NVFP4 Markov), and
-    disabled top-k/top-p/min-p. Changes Markov partition layout (needs fresh
+    draft depth and BF16 or FP8 Markov weights (rejects NVFP4 Markov). Supports
+    distributed inclusive top-k, top-p, and min-p target filtering when declared
+    by the recipe sampling policy, while fixed-unfiltered policies omit the
+    radix passes. Changes Markov partition layout (needs fresh
     weight export). Qualified at TP4 concurrency 1; TP2 and higher concurrency
     remain open in [docs/TODO.txt](../TODO.txt).
   - `--row-shard-prefill` / `--row-shard-attention`: row-sharded prefill (and
     sequence-parallel attention when both are set; `--row-shard-attention`
     requires `--row-shard-prefill`). Admits TP2 and TP4 on SM120/SM121, plus TP3
-    when cross-host SM121 RoCE or PCIe `DcpAllToAll` TP3 support is available.
+    on cross-host RoCE ranks, SM121, or when PCIe `DcpAllToAll` TP3 support is available.
     Rejected on standalone `--enable-offload` runs; permitted on unified
     `--enable-offload` exports where offloaded entries strip `--row-shard-prefill`
     and `--row-shard-attention` while resident entries retain them. Qualified for
@@ -68,9 +99,35 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     SM120/SM121 (enables TP1 and TP2 on standard checkpoints, and rate-grouped
     TrellisMX P8 offload / canonical multi-TP LCM sharing when a snapshot-local
     TrellisMX sidecar is present).
+  - `--resident-max-concurrency N`: decouple resident deployment max concurrency
+    from offloaded deployment concurrency during unified multi-TP exports by
+    preserving parent `--max-concurrency` and explicit speculative budgets on
+    the offload deployment while overriding and scaling them on the resident
+    deployment (for example `--max-concurrency 16 --resident-max-concurrency 32`
+    on unified TrellisMX 3.00 bpw TP1/2/3 exports; cannot accompany
+    `--offload-max-concurrency`).
   - `--steering-sidecar PATH`: removes a layer direction from attention and
     shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`
     (unsupported on reference SM103 preparation).
+- **SM120 TP3 / TP4 and TrellisMX status (implemented, pending locked-environment qualification):**
+  On single-host SM120 PCIe, `DeepSeek41TP3Policy` implements typed, frozen
+  placement/schedule/fusion policies derived from hardware topology and explicit
+  CLI flags:
+  - *SM120 TP3 all-resident (implemented; locked-environment qualification open in [docs/TODO.txt](../TODO.txt)):*
+    reclaims VRAM via zero-replication attention weight gather, host-mapped
+    embeddings (`HostRowGather`), host-staged vision/Markov/Engram staging, and
+    per-layer staged compilation so all 384 routed experts fit resident without
+    offload.
+  - *SM120 TP4 high-concurrency (text serving qualified at TP4; higher concurrency and packed-prefill / vocabulary-parallel combinations tracked in [docs/TODO.txt](../TODO.txt)):*
+    supports up to C=64 with packed prefill and vocabulary-parallel sampling.
+  - *Unified TrellisMX (implemented; locked-environment qualification open in [docs/TODO.txt](../TODO.txt)):*
+    2.35 bpw (`--tp 1,2`) and 3.00 bpw (`--tp 1,2,3`) exports share canonical
+    atoms across offloaded and resident deployments, apply the same host-staging
+    placement (`embed_host`, `vision_host`, `vision_arena_host`,
+    `markov_embed_host`, `engram_staging_host`, `admission_histogram_host`)
+    across TP1/TP2/TP3 resident and offload profiles, thin redundant prefill and
+    terminal-prefill graph capacities, and omit unused `wo_a.values_tiled`
+    copies (`tiled=False`) on TP2 resident CuTe-megakernel layers.
 - **DGX Spark TP3 note:** On GB10, TP3 with concurrency 32, 4 image slots, 7
   DSpark drafts, BF16 MLA, and CSF scales uses ~104.7 GiB/rank before cache
   backing; serve with `--memory-limit=-1G` (a 4 GiB reserve leaves insufficient
