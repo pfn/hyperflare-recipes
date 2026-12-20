@@ -198,12 +198,13 @@ def prepare(snapshot, config, *, progress=None, core_storage):
             **completion.buffers())
         vision_inputs = vision_prefill = vision_state = None
         if vision:
-            from .vision_state import FEATURE_TOKEN, FEATURES, HIDDEN, VisionInputs
+            from .vision_state import FEATURE_TOKEN, FEATURES, HIDDEN, VIDEO_TOKEN, VisionInputs
 
             with scratch_pool:
                 vision_inputs = VisionInputs.allocate(device)
             vision_prefill = PrefillVisionInputs.allocate(config.prefill_chunk_size, device)
-            vision_state = VisionState(inputs, vision_prefill, requests, image_token=FEATURE_TOKEN,
+            vision_state = VisionState(inputs, vision_prefill, requests,
+                                       image_token=(FEATURE_TOKEN, VIDEO_TOKEN),
                                        features=FEATURES, hidden=HIDDEN, image_slots=config.image_concurrency)
             buffers.update(**vision_inputs.buffers(), **vision_prefill.buffers())
         speculation = None

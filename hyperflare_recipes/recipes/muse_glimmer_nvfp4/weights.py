@@ -80,8 +80,13 @@ class ModelWeights:
             from .vision import VisionWeights
             with loading(), DirectWeightLoader(manifest, device, prefixes=(VISION_PREFIX,), progress=progress,
                                                progress_label="Load vision weights") as loader:
+                # The mapped-host tower reads garbage on shared-host gb202
+                # systems (verified A/B: identical stack, resident tower
+                # answers image prompts correctly, mapped tower hallucinates
+                # on any image). Keep the BF16 tower resident; the 96 GB
+                # deployment does not need the host-memory trim.
                 tower = VisionWeights.load(
-                    vision_model(manifest.snapshot), loader, host_allocator=host_allocator,
+                    vision_model(manifest.snapshot), loader, host_allocator=None,
                 )
         return cls(config, shard, embedding, norm, head, layers, torch.cuda.memory_allocated(device) - before,
                    draft=draft, vision=tower)
