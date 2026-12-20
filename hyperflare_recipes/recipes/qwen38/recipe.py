@@ -639,7 +639,7 @@ RECIPE = Recipe(
         }), draft_bytes=draft_spec(QWEN38_GEOMETRY).weight_bytes, label="DFlash2", mixed_prefill=False),
     }),
     max_images=4,
-    image_bytes=32 << 20,
+    image_bytes=128 << 20,
 )
 
 
@@ -793,5 +793,5 @@ QWEN4_35B_RECIPE = Recipe(
         }), draft_bytes=draft_spec(QWEN4_35B_GEOMETRY).weight_bytes, label="DFlash2", mixed_prefill=False),
     }),
     max_images=4,
-    image_bytes=32 << 20,
+    image_bytes=128 << 20,
 )
