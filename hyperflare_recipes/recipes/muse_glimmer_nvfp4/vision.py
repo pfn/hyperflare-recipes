@@ -19,6 +19,10 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 PATCH_CAPACITIES = (1024, 4096, 16384)
+# Per-request vision feature budget: at the reference 2 fps full-duration
+# sampling (7200 temporal pairs per hour) this admits one hour of video at
+# ~31 tokens per pair, within the declared 1M-token context.
+VISION_FEATURES = 229_376
 _FP4_E2M1_TABLE = (
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,

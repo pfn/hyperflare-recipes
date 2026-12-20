@@ -15,12 +15,14 @@ import torch
 
 from ignition.components.vision_delivery import PreparedFeaturePublication
 
-from .vision import PATCH_CAPACITIES, PIXEL_WIDTH, POSITION_TABLE, WIDTH, WINDOW_PATCHES, window_capacity
+from .vision import PATCH_CAPACITIES, PIXEL_WIDTH, POSITION_TABLE, VISION_FEATURES, WIDTH, WINDOW_PATCHES, window_capacity
 
 FEATURE_TOKEN = 200092  # <|patch|>
 VIDEO_TOKEN = 200091  # <|video|>
 PATCHES = PATCH_CAPACITIES[-1]
-FEATURES = 4 * (PATCHES // 4)  # four images of 4096 merged tokens per request
+# Arena rows match the per-request vision feature budget: every admitted
+# request's features must fit one slot.
+FEATURES = VISION_FEATURES
 HIDDEN = WIDTH
 
 
