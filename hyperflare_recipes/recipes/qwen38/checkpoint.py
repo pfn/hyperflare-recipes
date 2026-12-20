@@ -602,13 +602,21 @@ def _validate_tensors(
     for name in tuple(unmatched):
         if not name.endswith(".input_scale") or quantization is None:
             continue
-        entry = quantization.get(name.removesuffix(".input_scale"), {})
+        module = name.removesuffix(".input_scale")
+        entry = quantization.get(module)
+        if not isinstance(entry, Mapping):
+            # Expert projections declare quantization on their experts group,
+            # two names above the projection.
+            entry = quantization.get(module.rsplit(".", 2)[0])
+        if not isinstance(entry, Mapping) or entry.get("quant_algo") not in ("NVFP4", "W4A16_NVFP4"):
+            continue
         if (
-            entry.get("quant_algo") != "NVFP4"
-            or entry.get("weight_scale_encoding") is not None
+            entry.get("weight_scale_encoding") is not None
             or entry.get("storage") == "compressed_tensors"
         ):
             continue
+        # A calibrated activation scale only feeds A4 expert compute; under a
+        # W4A16 declaration the checkpoints still ship it unused, so drop it.
         tensor = tensors[name]
         if tensor.dtype != "F32" or tensor.shape not in ((), (1,)):
             raise CheckpointError(f"{name}: expected one F32 activation scale")
