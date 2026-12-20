@@ -15,7 +15,7 @@ from ignition.preparation.execution import GraphSignature
 from hyperflare_recipes.recipes.muse_glimmer_nvfp4.config import ModelConfig
 from hyperflare_recipes.recipes.muse_glimmer_nvfp4.contract import prepare
 from hyperflare_recipes.recipes.muse_glimmer_nvfp4.frontend import FRONTEND
-from hyperflare_recipes.recipes.muse_glimmer_nvfp4.vision import PATCH_CAPACITIES
+from hyperflare_recipes.recipes.muse_glimmer_nvfp4.vision import PATCH_CAPACITIES, VISION_FEATURES
 from hyperflare_recipes.recipes.muse_glimmer_nvfp4.vision_state import FEATURES, VisionInputs
 from hyperflare_recipes.recipes.muse_spark.pool import ContinuationPool, page_bytes
 
@@ -48,7 +48,8 @@ def test_text_contract_carries_spark_grammar_and_fp8_full_layer_pages(pool):
     assert encoded.cache.page_tokens == 128
     assert encoded.frontend.tools.kind == p.ATEM
     assert encoded.frontend.reasoning.kind == p.RECIPIENT_HEADERS
-    assert list(encoded.frontend.rejected_tokens) == [200091]
+    # The video token joined the declared placeholders, so nothing is rejected.
+    assert list(encoded.frontend.rejected_tokens) == []
     # The text-only package names no image preparation: Helios rejects image parts outright.
     assert encoded.vision.max_images == 0 and not encoded.vision.patch_capacities
     assert encoded.frontend.image_preparation == 0 and not encoded.frontend.HasField("image_tokens")
@@ -72,10 +73,10 @@ def test_vision_block_and_vision_graph_inputs_join_the_text_contract(pool):
     signatures = {**text_signatures(), **vision_signatures()}
     encoded = ParseDict(prepare(signatures, buffers, pool, vocabulary=202048, image_slots=2), p.ModelContract())
     assert encoded.vision.feature_slots == 2 and encoded.vision.max_images == 4
-    assert encoded.vision.features_per_request == FEATURES == 16384
+    assert encoded.vision.features_per_request == FEATURES == VISION_FEATURES
     assert encoded.vision.patches_per_feature == 4
     assert list(encoded.vision.patch_capacities) == [1024, 4096, 16384]
-    assert encoded.frontend.image_preparation == FRONTEND["image_preparation"] == p.MUSE_GLIMMER_IMAGE_PREPARATION
+    assert encoded.frontend.image_preparation == FRONTEND["image_preparation"] == p.WINDOWED_PATCH_IMAGE_PREPARATION
     assert encoded.frontend.image_layout == p.WINDOWED_IMAGE_LAYOUT
     assert encoded.frontend.image_tokens.feature_token == 200092
     vision = [g for g in encoded.graphs if g.kind == p.VISION]

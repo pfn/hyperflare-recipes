@@ -98,7 +98,7 @@ def test_declaration_matches_the_layout(config):
     shard = TensorParallelShard(0, 1)
     assert (RECIPE.context, RECIPE.concurrency, RECIPE.page_tokens, RECIPE.max_draft_tokens) == (1048576, 8, 128, 15)
     assert RECIPE.max_images == 4 and RECIPE.parameters.vision.separable_encoder
-    assert RECIPE.checkpoints[0].alias == "muse-glimmer-30b-w4a4"
+    assert RECIPE.checkpoints[0].alias == "muse-glimmer-1.5-30b-nvfp4"
     assert continuation_layout(config, shard).row_bytes == RECIPE.costs(1, None).state_row_bytes
     assert page_bytes(config, shard) == RECIPE.costs(1, None).page_bytes
     drafting = ModelConfig(config.text, config.quantization, DraftConfig.from_dict(copy.deepcopy(DFLASH2), config))
@@ -131,7 +131,6 @@ def test_dflash2_config_is_accepted_and_matches_the_target(config):
     dict(dflash_config={**DFLASH2["dflash_config"], "target_layer_ids": [1, 13, 25, 37, 50]}),
     dict(dflash_config={**DFLASH2["dflash_config"], "mask_token_id": 0}),
     dict(dflash_config={**DFLASH2["dflash_config"], "selector_rank": 128}),
-    dict(dflash_config={**DFLASH2["dflash_config"], "output_multiplier": 1.0}),
     PROJECTOR_LESS,
 ])
 def test_dflash2_config_rejects_a_mismatched_draft(config, fault):

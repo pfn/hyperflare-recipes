@@ -109,7 +109,7 @@ def test_recipe_prepare_runs_in_process_on_one_gpu(monkeypatch, tmp_path):
         prepare=lambda snapshot, config, **options: captured.update(config=config, **options) or config))
     params = _parameters(speculation=False, lock_gpu_clocks=True, autotune_effort="off")
     plan = SimpleNamespace(world_size=1, speculation=None, parameters=params, tuning_replica=None,
-        declared_context=131072, snapshots=2, costs=SimpleNamespace(state_row_bytes=1 << 20),
+        recipe=RECIPE, declared_context=131072, snapshots=2, costs=SimpleNamespace(state_row_bytes=1 << 20),
         headroom_bytes=1 << 30, reserve_bytes=1 << 30, hub_cache=tmp_path)
     storage = object()
     # Serving and benchmarking call prepare(..., core_storage=...); the recipe forwards it to its bootstrap.
