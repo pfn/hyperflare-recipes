@@ -12,7 +12,11 @@ VOCABULARY = 248320
 INPUT_VOCABULARY = 248320
 FEATURE_TOKEN = 248056
 PATCH_CAPACITIES = (256, 1024, 4096, 16384)
-VISION = {'features_per_request': 16384, 'max_images': 4, 'patches_per_feature': 4,
+# Per-request vision feature budget: at the reference 2 fps full-duration
+# sampling (7200 temporal pairs per hour) this admits one hour of video at
+# ~31 tokens per pair, within the 1M-token context.
+VISION_FEATURES = 229_376
+VISION = {'features_per_request': VISION_FEATURES, 'max_images': 4, 'patches_per_feature': 4,
           'patch_capacities': list(PATCH_CAPACITIES)}
 
 

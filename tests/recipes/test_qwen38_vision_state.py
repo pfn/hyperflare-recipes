@@ -30,9 +30,9 @@ CUDA = pytest.mark.skipif(
 def test_native_vision_staging_and_arena_geometry():
     features = VisionFeatureState.allocate("cpu")
     inputs = VisionInputs.allocate("cpu")
-    assert features.arena.shape == (4, 16384, 2560)
+    assert features.arena.shape == (4, 229376, 2560)
     assert features.arena.dtype == torch.bfloat16
-    assert features.arena.numel() * 2 == 335544320
+    assert features.arena.numel() * 2 == 4697620480
     assert (
         torch.count_nonzero(features.count)
         == torch.count_nonzero(features.generation)

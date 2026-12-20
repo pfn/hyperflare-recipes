@@ -45,6 +45,7 @@ from hyperflare_recipes.parameters import (
     TieredMoeOffloadParameters,
 )
 from .checkpoint_schema import ARCHITECTURE, MODEL_ID, PLE_PREFIX, REVISION, TEXT_GEOMETRY
+from .contract import VISION_FEATURES
 from .draft_config import draft_spec
 from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, geometry_for_config
 
@@ -61,10 +62,10 @@ _GRAPH_BYTES = {1: 7168 << 20, 2: 8000 << 20, 4: 8576 << 20}
 # TP1 reserve reflects measured SM120 Qwen4-35B capture pool (~710 MiB); TP2/TP4 retain conservative defaults.
 _GRAPH_BYTES_QWEN4_35B = {1: 2560 << 20, 2: 5632 << 20, 4: 6144 << 20}
 _MOE_DECODE_A16_INTERMEDIATE_WIDTH = 640
-# Fixed VisionInputs upload buffers (16,384 patches), per-slot 16,384-vector BF16 feature arenas,
-# and replicated model.visual.* tower weights per rank.
+# Fixed VisionInputs upload buffers (16,384 patches), per-slot BF16 feature arenas sized to the
+# per-request vision feature budget, and replicated model.visual.* tower weights per rank.
 _VISION_INPUT_BYTES = 101_711_900
-_VISION_FEATURES = 16_384
+_VISION_FEATURES = VISION_FEATURES
 _VISION_TOWER_BYTES_QWEN38 = 326_652_352
 _VISION_TOWER_BYTES_QWEN4_35B = 325_324_224
 
@@ -655,7 +656,7 @@ RECIPE = Recipe(
         }), draft_bytes=draft_spec(QWEN38_GEOMETRY).weight_bytes, label="DFlash2", mixed_prefill=False),
     }),
     max_images=4,
-    image_bytes=32 << 20,
+    image_bytes=128 << 20,
 )
 
 
@@ -809,5 +810,5 @@ QWEN4_35B_RECIPE = Recipe(
         }), draft_bytes=draft_spec(QWEN4_35B_GEOMETRY).weight_bytes, label="DFlash2", mixed_prefill=False),
     }),
     max_images=4,
-    image_bytes=32 << 20,
+    image_bytes=128 << 20,
 )

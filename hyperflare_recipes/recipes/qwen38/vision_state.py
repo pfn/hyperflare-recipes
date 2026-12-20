@@ -15,10 +15,13 @@ import triton.language as tl
 from ignition.components.sampling import _completion_fields, _write_completion
 from ignition.preparation.triton import prepare_triton
 
+from .contract import VISION_FEATURES
 from .sampling import DeviceRequestState
 from .vision import VisionMetadata
 
-FEATURES = 16384
+# Arena rows match the per-request vision feature budget: every admitted
+# request's features must fit one slot.
+FEATURES = VISION_FEATURES
 WIDTH = 2560
 PATCHES = 16384
 VISION_ERROR_BASE = 128
