@@ -12,10 +12,12 @@ VOCABULARY = 248320
 INPUT_VOCABULARY = 248320
 FEATURE_TOKEN = 248056
 PATCH_CAPACITIES = (256, 1024, 4096, 16384)
-# Per-request vision feature budget: at the reference 2 fps full-duration
-# sampling (7200 temporal pairs per hour) this admits one hour of video at
-# ~31 tokens per pair, within the 1M-token context.
-VISION_FEATURES = 229_376
+# Per-request vision feature budget. Any duration still admits (helios
+# downscales frames so pairs x tokens-per-pair fits): 65536 serves a
+# two-minute clip at full resolution (35880 features) and one hour at ~9
+# tokens per pair, within the 1M-token context, while one slot of this
+# budget costs 320 MiB instead of 1.1 GiB.
+VISION_FEATURES = 65_536
 VISION = {'features_per_request': VISION_FEATURES, 'max_images': 4, 'patches_per_feature': 4,
           'patch_capacities': list(PATCH_CAPACITIES)}
 
