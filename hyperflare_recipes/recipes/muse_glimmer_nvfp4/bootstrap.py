@@ -289,7 +289,10 @@ def prepare(snapshot, config, *, progress=None, core_storage):
                 forward = PreparedResume(mode_weights, requests, pool, inputs, completion, frame, sequence, rows=capacity,
                     runtime=None, vocabulary_runtime=None, coordinator=None,
                     session=session, name=name)
-                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                resume_fields = (*row_inputs, "sampling_grammar_mask")
+                if steering is not None:
+                    resume_fields = (*resume_fields, "steering_scales")
+                add(name, forward, "resume", capacity, 1, resume_fields, enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
