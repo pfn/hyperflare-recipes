@@ -30,9 +30,14 @@ CUDA = pytest.mark.skipif(
 def test_native_vision_staging_and_arena_geometry():
     features = VisionFeatureState.allocate("cpu")
     inputs = VisionInputs.allocate("cpu")
-    assert features.arena.shape == (1, 65536, 2560)
+    # Four image slots by default (image_concurrency); one slot per vision request.
+    assert features.arena.shape == (4, 65536, 2560)
     assert features.arena.dtype == torch.bfloat16
-    assert features.arena.numel() * 2 == 335544320
+    assert features.arena.numel() * 2 == 1342177280
+    single = VisionFeatureState.allocate("cpu", image_slots=1)
+    assert single.arena.shape == (1, 65536, 2560)
+    assert single.arena.dtype == torch.bfloat16
+    assert single.arena.numel() * 2 == 335544320
     assert (
         torch.count_nonzero(features.count)
         == torch.count_nonzero(features.generation)
