@@ -24,10 +24,10 @@ FRONTEND = c.frontend(
     message_end_markers=["<|eom|>", "<|eot|>"],
     prefix_boundary=None,
 )
-FRONTEND["image_preparation"] = p.PATCH_MERGE_IMAGE_PREPARATION
-FRONTEND["image_layout"] = p.BRACKETED_IMAGE_LAYOUT
+FRONTEND["image_preparation"] = p.WINDOWED_PATCH_IMAGE_PREPARATION
+FRONTEND["image_layout"] = p.WINDOWED_IMAGE_LAYOUT
 FRONTEND["image_tokens"] = dict(feature_token=200092, span=None)
-FRONTEND["rejected_tokens"] = [200091]
+FRONTEND["rejected_tokens"] = []
 FRONTEND["reasoning"] = dict(
     kind=p.RECIPIENT_HEADERS,
     open="<|start|>assistant to=self<|message|>",
@@ -88,16 +88,30 @@ def prepare_frontend(snapshot: str | Path, *, eos_token_ids, vision: bool = True
             or not 0 < max_image_tokens <= 4096
         ):
             raise ValueError("unsupported Muse-Glimmer image preprocessing configuration")
+        # The windowed layout expands <|video|> into the vid envelope form; the
+        # tokenizer must carry each marker atomically for the expansion to
+        # re-encode it.
+        for marker in ("<|vid_start|>", "<|vid_frame_separator|>", "<|vid_end|>"):
+            vid_id = tokenizer.token_to_id(marker)
+            if vid_id is None or tokenizer.encode(marker, add_special_tokens=False).ids != [vid_id]:
+                raise ValueError(f"Muse Glimmer tokenizer must encode {marker} as one atomic token")
+        # The fork-path video pipeline samples at a fixed rate and pairs frames; a
+        # checkpoint whose video preprocessor disagrees would decode differently
+        # than the reference sampler.
+        video = processor.get("video_processor")
+        expected = {"fps": 2.0, "temporal_patch_size": 2, "max_video_frame_tokens": 256}
+        if not isinstance(video, dict) or any(video.get(key) != value for key, value in expected.items()):
+            raise ValueError(
+                "Muse Glimmer video processor must sample at fps 2.0 with "
+                "temporal_patch_size 2 and 256 max frame tokens"
+            )
         settings["image"] = {
-            "patch_merge": dict(
-                patch_size=14,
-                min_pixels=28 * 28,
-                max_pixels=max_image_tokens * 28 * 28,
+            "windowed_patch": dict(
+                max_image_tokens=max_image_tokens,
                 image_mean=image["image_mean"],
                 image_std=image["image_std"],
-                image_token="<|patch|>",
-                start_token="<|image_start|>",
-                end_token="<|image_end|>",
+                envelope={"start_token": "<|image_start|>", "end_token": "<|image_end|>"},
+                video_token_id=200091,
             )
         }
     return settings

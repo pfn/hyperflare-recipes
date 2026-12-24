@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import hashlib
 import json
 from pathlib import Path
 from types import MappingProxyType
@@ -14,7 +15,14 @@ from typing import Any
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
 from ignition.errors import UsageError
-from ignition.parameters import ParameterContext, RecipeParameters, SpeculationParameters, VisionParameters
+from ignition.parameters import (
+    ParameterContext,
+    ParameterScope,
+    RecipeParameters,
+    SpeculationParameters,
+    VisionParameters,
+    param,
+)
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import KvCacheDtypeParameters, NativeDenseActivationsParameters
@@ -89,6 +97,46 @@ class MuseGlimmerParameters(RecipeParameters):
     )
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     vision: VisionParameters = VisionParameters(separable_encoder=True)
+    steering_sidecar: str | None = param(
+        None,
+        flag="--steering-sidecar",
+        metavar="PATH",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help=(
+            "path to a Flare Schema-v2 safetensors steering sidecar (rank 1..3 orthonormal directions,"
+            " scalar or vector strength in [0, 2], optional post_o_proj read_basis; pre_o_proj is not"
+            " implemented) applied to Muse-Glimmer post-MLP block residual outputs and scaled per"
+            " request by core_parameters.steering_scale in [0, 1]"
+        ),
+        status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
+    )
+
+    def __post_init__(self) -> None:
+        if self.steering_sidecar is not None and (
+            not isinstance(self.steering_sidecar, str) or not self.steering_sidecar.strip()
+        ):
+            raise ValueError("steering_sidecar must be None or a non-empty path string")
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.steering_sidecar is not None:
+            sidecar_path = Path(self.steering_sidecar).expanduser()
+            if not sidecar_path.is_file():
+                raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
+
+    def manifest_parameters(self, context: ParameterContext):
+        entries = list(super().manifest_parameters(context))
+        if self.steering_sidecar is not None:
+            path = Path(self.steering_sidecar).expanduser()
+            try:
+                with path.open("rb") as sidecar:
+                    digest = hashlib.file_digest(sidecar, "sha256").hexdigest()
+            except OSError as exc:
+                raise UsageError(f"failed to read --steering-sidecar file {path}: {exc}") from exc
+            entries.append(("muse_glimmer.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
+        return entries
 
 
 def inspect_replacement(metadata, replacement):
@@ -189,7 +237,7 @@ RECIPE = Recipe(
     usage=usage,
     inspect_replacement=inspect_replacement,
     max_images=VISION_MAX_IMAGES,
-    image_bytes=_IMAGE_SLOT_BYTES,
+    image_bytes=128 << 20,
     checkpoints=(
         Checkpoint(
             alias="muse-glimmer-1.5-30b-nvfp4",
@@ -212,11 +260,11 @@ RECIPE = Recipe(
         speculation=SpeculationParameters(
             method="dflash2",
             supported_methods=("dflash2",),
-            draft_tokens=7,
+            draft_tokens=15,
             max_draft_tokens=15,
             packed_verification=True,
-            token_capacity=64,
-            graph_budget=16,
+            token_capacity=128,
+            graph_budget=64,
         ),
     ),
     ranks=_FP8_RANKS,
