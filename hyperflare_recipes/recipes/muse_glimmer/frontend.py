@@ -26,7 +26,7 @@ FRONTEND = c.frontend(
 )
 FRONTEND["image_preparation"] = p.WINDOWED_PATCH_IMAGE_PREPARATION
 FRONTEND["image_layout"] = p.WINDOWED_IMAGE_LAYOUT
-FRONTEND["image_tokens"] = dict(feature_token=200092, span=None)
+FRONTEND["image_tokens"] = dict(feature_token=200092, span=None, video_feature_token=200091)
 FRONTEND["rejected_tokens"] = []
 FRONTEND["reasoning"] = dict(
     kind=p.RECIPIENT_HEADERS,
