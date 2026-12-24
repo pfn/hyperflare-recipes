@@ -164,74 +164,31 @@ def test_two_host_partitions(checkpoint, assistant, rank):
         replace(config, hosts=None)
 
 
-@pytest.mark.parametrize("grid_h,grid_w", [(4, 4), (16, 24), (32, 32), (34, 66), (64, 64)])
-def test_vision_bilinear_pos_emb_and_window_partition_match_transformers(grid_h, grid_w):
-    from transformers.models.muse_glimmer.modeling_muse_glimmer import (
-        get_vision_interpolation_indices_and_weights,
-        get_vision_window_index,
-    )
+def test_vision_buffer_geometry():
+    """Windowed tower buffers: patch grid, window segments, and the reverse index."""
+    import torch
+
     from hyperflare_recipes.recipes.muse_glimmer.vision import (
-        POSITION_TABLE,
-        bilinear_position_embeddings,
+        VisionMetadata,
+        VisionScratch,
         window_capacity,
-        window_partition,
     )
 
-    # Order patches in 2x2 merged blocks, matching Helios PatchMerge / Bracketed layout.
-    n = grid_h * grid_w
-    bh, bw = grid_h // 2, grid_w // 2
-    rows = torch.arange(grid_h).view(bh, 2, 1, 1).expand(bh, 2, bw, 2).permute(0, 2, 1, 3).reshape(n)
-    cols = torch.arange(grid_w).view(1, 1, bw, 2).expand(bh, 2, bw, 2).permute(0, 2, 1, 3).reshape(n)
-    positions = torch.stack((rows, cols), dim=1)
-    live = torch.ones(n, dtype=torch.bool)
-    table = torch.randn(POSITION_TABLE, 16)
-
-    # Compare bilinear position embedding against transformers on raster-ordered grid.
-    grid_thw = torch.tensor([[1, grid_h, grid_w]], dtype=torch.long)
-    ref_idx, ref_w = get_vision_interpolation_indices_and_weights(
-        grid_thw,
-        num_grid_per_side=32,
-        mode="bilinear",
-        align_corners=False,
-        spatial_merge_size=1,
-        padding="zeros",
-    )
-    ref_raster = (table[ref_idx] * ref_w[:, :, None]).sum(dim=1)
-    actual_merged = bilinear_position_embeddings(
-        table, positions, live, torch.tensor(grid_h), torch.tensor(grid_w)
-    )
-    raster_index = rows * grid_w + cols
-    assert torch.allclose(actual_merged, ref_raster[raster_index], atol=2e-5)
-
-    # Compare window partition against transformers.
-    ref_win_idx, ref_cu_win = get_vision_window_index(
-        grid_thw, spatial_merge_size=1, window_size=32 * 14, patch_size=14
-    )
-    max_wins = window_capacity(n, 1)
-    perm, inv_perm, cu_win = window_partition(
-        positions, live, torch.tensor(grid_h), torch.tensor(grid_w), max_wins
-    )
-    assert torch.equal(raster_index[perm], ref_win_idx)
-    assert torch.equal(perm[inv_perm], torch.arange(n))
-    active_wins = len(ref_cu_win) - 1
-    assert torch.equal(cu_win[: active_wins + 1], ref_cu_win.to(torch.int32))
-    assert bool((cu_win[active_wins + 1 :] == n).all())
+    metadata = VisionMetadata.allocate(1024, 1, torch.device("cpu"))
+    scratch = VisionScratch.allocate(1024, torch.device("cpu"))
+    assert scratch.patches.shape == (1024, 1176)
+    assert scratch.query.shape == (1024, 16, 96)
+    assert scratch.merged.shape == (256, 6144)
+    assert scratch.output.shape == (256, 6656)
+    assert metadata.position_ids.shape == (1024, 2)
+    assert metadata.cu_seqlens.shape == (2,)
+    assert metadata.cu_window_seqlens.shape == (window_capacity(1024, 1) + 1,)
+    assert metadata.reverse_index.shape == (1024,)
+    assert metadata.num_patches.item() == 0
+    with pytest.raises(ValueError):
+        VisionScratch.allocate(1023, torch.device("cpu"))
 
 
-def test_patch_embedding_column_permutation_matches_temporal_channel_order():
-    from hyperflare_recipes.recipes.muse_glimmer.vision import (
-        PIXEL_WIDTH,
-        VISION_HIDDEN,
-        permute_patch_embedding_weight,
-    )
-
-    weight = torch.randn(VISION_HIDDEN, PIXEL_WIDTH, dtype=torch.float64)
-    # One RGB patch duplicated temporally: [T=2, C=3, 14, 14] vs Helios [C=3, T=2, 14, 14].
-    frame = torch.randn(1, 3, 14, 14, dtype=torch.float64)
-    x_tc = frame.unsqueeze(1).expand(1, 2, 3, 14, 14).reshape(1, PIXEL_WIDTH)
-    x_ct = frame.unsqueeze(2).expand(1, 3, 2, 14, 14).reshape(1, PIXEL_WIDTH)
-    permuted = permute_patch_embedding_weight(weight)
-    assert torch.allclose(x_tc @ weight.T, x_ct @ permuted.T, atol=1e-11)
 
 
 def test_multimodal_frontend_and_language_model_only(checkpoint):

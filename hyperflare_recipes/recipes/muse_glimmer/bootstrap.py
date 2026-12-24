@@ -55,16 +55,16 @@ from .decoder import PreparedDecoder, PreparedResume, Scratch
 from .frontend import prepare_frontend, runtime_assets
 from .pool import ContinuationPool, continuation_layout, page_bytes, resolve_kv_dtype
 from .recipe import MuseGlimmerParameters, RECIPE
-from .vision import (
+from .vision import PATCH_CAPACITIES, PreparedVision, VisionMetadata, VisionScratch
+from .vision_state import (
     FEATURE_TOKEN,
     FEATURES,
-    PATCH_CAPACITIES,
-    PreparedVision,
+    HIDDEN,
+    VIDEO_TOKEN,
     PreparedVisionGeneration,
     VisionInputs,
-    VisionScratch,
 )
-from .weights import ModelWeights
+from .weights import ModelWeights, vision_model
 
 
 @dataclass(frozen=True)
@@ -344,11 +344,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                 kv_dtype=kv_dtype,
                 buffers=graph_buffers.cursor(),
             )
-            vision_storage = (
-                VisionScratch.allocate(PATCH_CAPACITIES[-1], device, buffers=graph_buffers.cursor())
-                if config.vision
-                else None
-            )
+            vision_storage = None
         vision_inputs = VisionInputs.allocate(device) if config.vision else None
         vision_prefill = vision_state = None
         if config.vision:
@@ -359,6 +355,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                 requests,
                 image_slots=image_capacity(slots, config.image_concurrency),
                 image_token=FEATURE_TOKEN,
+                video_token=VIDEO_TOKEN,
                 features=FEATURES,
                 hidden=weights.config.hidden,
             )
@@ -510,17 +507,24 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         if config.vision:
             for capacity in reversed(PATCH_CAPACITIES):
                 name = f"vision{capacity}"
+                cursor = graph_buffers.cursor()
+                scratch = VisionScratch.allocate(capacity, device, buffers=cursor)
+                vision_metadata = VisionMetadata.allocate(capacity, 1, device, buffers=cursor)
                 encoder = PreparedVision(
+                    vision_model(snapshot),
+                    scratch,
+                    vision_metadata,
                     weights.vision,
-                    vision_storage.rows(capacity),
-                    vision_inputs,
                     session=session,
-                    workspace=arena,
                     name=name,
+                    attention_workspace=arena,
                 )
                 add(
                     name,
-                    PreparedVisionGeneration(encoder, vision_state, completion, frame, sequence),
+                    PreparedVisionGeneration(
+                        encoder, vision_inputs, vision_state, completion, frame, sequence,
+                        buffers=cursor,
+                    ),
                     "vision",
                     1,
                     capacity,

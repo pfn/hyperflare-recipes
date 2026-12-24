@@ -92,12 +92,13 @@ def prepare(
     vision = None
     frontend = FRONTEND
     if "vision" in kinds:
-        from .vision import FEATURES, MAX_IMAGES, PATCH_CAPACITIES, PIXEL_WIDTH
+        from .vision import PATCH_CAPACITIES, PIXEL_WIDTH
+        from .vision_state import FEATURES
 
         vision = dict(
             feature_slots=image_slots,
             features_per_request=FEATURES,
-            max_images=MAX_IMAGES,
+            max_images=4,
             patches_per_feature=4,
             patch_capacities=list(PATCH_CAPACITIES),
         )

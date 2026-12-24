@@ -10,6 +10,8 @@ import torch
 
 from hyperflare_recipes.components.steering import SteeringSidecarV2
 from hyperflare_recipes.components.weights import DirectWeightLoader, transient_storage_context
+
+VISION_PREFIX = "model.vision_"
 from ignition.preparation.persistent import allocated_tensor_bytes, persistent_empty
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -87,8 +89,18 @@ class ModelWeights:
         if vision:
             from .vision import VisionWeights
 
-            with transient_storage_context(core_storage):
-                vision_weights = VisionWeights.load(manifest, config, device, progress=progress)
+            with transient_storage_context(core_storage), DirectWeightLoader(
+                manifest, device, prefixes=(VISION_PREFIX,), progress=progress,
+                progress_label="Load vision weights",
+            ) as loader:
+                # The mapped-host tower reads garbage on shared-host gb202
+                # systems (verified A/B in the windowed recipe: identical stack,
+                # resident tower answers image prompts, mapped tower
+                # hallucinates on any image). Keep the BF16 tower resident; the
+                # 96 GB deployment does not need the host-memory trim.
+                vision_weights = VisionWeights.load(
+                    vision_model(manifest.snapshot), loader, host_allocator=None,
+                )
         steering = (
             SteeringSidecarV2.load(
                 Path(steering_sidecar).expanduser(),
@@ -177,3 +189,17 @@ class GlimmerLoader(DirectWeightLoader):
         )
         down = self.load_linear(base + ".mlp.down_proj", columns=intermediate)
         return LayerWeights(qkv, output, *norms, gate_up, down)
+
+
+def vision_model(snapshot):
+    """The canonical tower on the meta device: parameter names for the loader, modules for each vision graph."""
+    import json as _json
+
+    from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerVisionConfig
+    from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerVisionModel
+
+    config = MuseGlimmerVisionConfig(**_json.loads((Path(snapshot) / "config.json").read_text())["vision_config"])
+    config._attn_implementation = "eager"
+    with torch.device("meta"):
+        module = MuseGlimmerVisionModel(config)
+    return module.eval().requires_grad_(False)
