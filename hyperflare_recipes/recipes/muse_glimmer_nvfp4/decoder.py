@@ -14,6 +14,7 @@ from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.paged_resume import PreparedResume as _PreparedResume
+from hyperflare_recipes.components.steering import project_subspace_steering
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.examples import declaration_tensor
 
@@ -125,13 +126,19 @@ class PreparedDecoder:
                 index, w, weights.config, weights.shard, scratch.normalized, scratch.attention,
                 metadata, pool, mode=mode, runtime=runtime, coordinator=coordinator,
                 session=session, name=prefix + ".attention", workspace=workspace,
-                steering=None if steering is None else steering.layers.get(index),
             )
             feedforward = PreparedFeedForward(
                 w, scratch, runtime=runtime, coordinator=coordinator,
                 session=session, name=prefix + ".mlp", workspace=workspace,
             )
             self.layers.append(decoder_layer(weights.config, w, attention, feedforward))
+        # Per-layer steering applied at the post-MLP residual: the sidecar's
+        # directions read the residual stream, matching the upstream
+        # muse_glimmer steering placement (recipes PR #689).
+        self.layer_steering = tuple(
+            None if steering is None else steering.layers.get(index)
+            for index in range(len(self.layers))
+        )
         self.norm = norm("rms", weights.norm, dimension=c["hidden_size"], eps=c["rms_norm_eps"])
         self.target_layers = () if weights.draft is None else tuple(weights.config.draft.target_layers)
         # Read during preparation by components/paged_generation.py and components/parallel_draft.py
@@ -180,6 +187,16 @@ class PreparedDecoder:
         taps = {} if self.target_layers else None
         for index, layer in enumerate(self.layers):
             hidden = layer(hidden, metadata=m, records=records)
+            layer_steering = getattr(self, "layer_steering", ())
+            steering = layer_steering[index] if index < len(layer_steering) else None
+            if steering is not None:
+                if m.steering_scale is None:
+                    raise ValueError("steered Muse Glimmer decoder requires per-token steering scales")
+                hidden = project_subspace_steering(
+                    hidden, steering.basis, steering.strength, m.steering_scale,
+                    read_input=hidden if steering.read_basis is not None else None,
+                    read_basis=steering.read_basis, inplace=False,
+                )
             if taps is not None and index in self.target_layers:
                 taps[index] = hidden
         auxiliary = torch.cat([taps[i] for i in self.target_layers], dim=-1) if taps else None
